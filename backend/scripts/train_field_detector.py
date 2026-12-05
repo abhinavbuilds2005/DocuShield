@@ -52,14 +52,15 @@ BaseTrainer.save_model = _direct_file_save_model
 
 from ultralytics import YOLO
 
-DATASET_ROOT = Path("data/aadhaar_field_detection")
-DATA_YAML = DATASET_ROOT / "data.yaml"
+PROCESSED_YAML = Path("data/processed/aadhaar_field_detection/data.yaml")
+FALLBACK_YAML = Path("data/aadhaar_field_detection/data.yaml")
+DATA_YAML = PROCESSED_YAML if PROCESSED_YAML.exists() else FALLBACK_YAML
 MODELS_DIR = Path("models")
 REPORTS_DIR = Path("reports/aadhaar_field_detection")
 PROJECT_RUNS = Path("runs/field_detection")
 
 
-def train_field_detector(epochs: int = 15, batch_size: int = 8, imgsz: int = 640):
+def train_field_detector(epochs: int = 20, batch_size: int = 8, imgsz: int = 640):
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -109,7 +110,7 @@ def train_field_detector(epochs: int = 15, batch_size: int = 8, imgsz: int = 640
     train_duration = time.time() - start_train_time
 
     # 3. Locate best model weights and copy to models/
-    run_dir = PROJECT_RUNS / "aadhaar_yolov8n"
+    run_dir = Path(results.save_dir) if hasattr(results, "save_dir") else (PROJECT_RUNS / "aadhaar_yolov8n")
     best_weights = run_dir / "weights" / "best.pt"
     if not best_weights.exists():
         best_weights = run_dir / "weights" / "last.pt"
@@ -131,8 +132,9 @@ def train_field_detector(epochs: int = 15, batch_size: int = 8, imgsz: int = 640
 
     eval_model = YOLO(str(dest_model_path))
 
-    # Evaluate on Validation set
+    # Evaluate on Validation and held-out Test sets
     val_metrics = eval_model.val(data=str(DATA_YAML.resolve()), split="val", device=device, workers=0)
+    test_metrics = eval_model.val(data=str(DATA_YAML.resolve()), split="test", device=device, workers=0)
 
     # Latency benchmarking on CPU
     print("\n[BENCHMARK] Measuring CPU inference speed on sample document...")
@@ -154,30 +156,31 @@ def train_field_detector(epochs: int = 15, batch_size: int = 8, imgsz: int = 640
     # Class names mapping
     class_names = eval_model.names
 
-    # Extract per-class metrics
+    # Extract per-class metrics (from held-out test set)
     per_class_metrics = {}
     try:
         for idx, cls_name in class_names.items():
             per_class_metrics[cls_name] = {
-                "precision": round(float(val_metrics.box.p[idx]), 4) if hasattr(val_metrics.box, "p") and len(val_metrics.box.p) > idx else 0.0,
-                "recall": round(float(val_metrics.box.r[idx]), 4) if hasattr(val_metrics.box, "r") and len(val_metrics.box.r) > idx else 0.0,
-                "map50": round(float(val_metrics.box.ap50[idx]), 4) if hasattr(val_metrics.box, "ap50") and len(val_metrics.box.ap50) > idx else 0.0,
-                "map50_95": round(float(val_metrics.box.ap[idx]), 4) if hasattr(val_metrics.box, "ap") and len(val_metrics.box.ap) > idx else 0.0,
+                "precision": round(float(test_metrics.box.p[idx]), 4) if hasattr(test_metrics.box, "p") and len(test_metrics.box.p) > idx else 0.0,
+                "recall": round(float(test_metrics.box.r[idx]), 4) if hasattr(test_metrics.box, "r") and len(test_metrics.box.r) > idx else 0.0,
+                "map50": round(float(test_metrics.box.ap50[idx]), 4) if hasattr(test_metrics.box, "ap50") and len(test_metrics.box.ap50) > idx else 0.0,
+                "map50_95": round(float(test_metrics.box.ap[idx]), 4) if hasattr(test_metrics.box, "ap") and len(test_metrics.box.ap) > idx else 0.0,
             }
     except Exception as e:
         print(f"[NOTE] Per-class extraction note: {e}")
 
     # Copy curves and confusion matrix artifacts to reports/
-    for artifact in ["confusion_matrix.png", "results.png", "val_batch0_pred.jpg", "F1_curve.png", "PR_curve.png"]:
+    for artifact in ["confusion_matrix.png", "confusion_matrix_normalized.png", "results.png", "val_batch0_pred.jpg", "BoxF1_curve.png", "BoxPR_curve.png"]:
         src = run_dir / artifact
         if src.exists():
             _safe_chunked_copy(str(src), str(REPORTS_DIR / artifact))
 
     eval_report = {
         "metric_type": "Field Detection Performance",
+        "dataset_config": str(DATA_YAML.resolve()),
         "forensic_notice": (
             "These metrics quantify the model's ability to locate document regions "
-            "(bounding boxes for Name, DOB, Aadhaar number, Photo, QR, Header). "
+            "(bounding boxes for aadhaar_number, name, dob, gender, address). "
             "They do NOT represent genuine-vs-fake document authenticity accuracy."
         ),
         "model_architecture": "YOLOv8n (nano)",
@@ -185,11 +188,18 @@ def train_field_detector(epochs: int = 15, batch_size: int = 8, imgsz: int = 640
         "model_size_mb": round(model_size_mb, 2),
         "training_device": f"{device} ({device_name})",
         "training_duration_seconds": round(train_duration, 1),
-        "overall_performance": {
+        "val_performance": {
             "mAP50": round(float(val_metrics.box.map50), 4),
             "mAP50_95": round(float(val_metrics.box.map), 4),
             "mean_precision": round(float(val_metrics.box.mp), 4),
             "mean_recall": round(float(val_metrics.box.mr), 4)
+        },
+        "overall_performance": {
+            "split": "test",
+            "mAP50": round(float(test_metrics.box.map50), 4),
+            "mAP50_95": round(float(test_metrics.box.map), 4),
+            "mean_precision": round(float(test_metrics.box.mp), 4),
+            "mean_recall": round(float(test_metrics.box.mr), 4)
         },
         "per_class_performance": per_class_metrics,
         "inference_latency": {
@@ -216,4 +226,4 @@ def train_field_detector(epochs: int = 15, batch_size: int = 8, imgsz: int = 640
 
 
 if __name__ == "__main__":
-    train_field_detector(epochs=15, batch_size=8, imgsz=640)
+    train_field_detector(epochs=20, batch_size=8, imgsz=640)

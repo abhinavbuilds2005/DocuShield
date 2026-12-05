@@ -146,16 +146,84 @@ def mask_dob(val: Any) -> Any:
 
 def mask_passport(val: Any) -> Any:
     """
-    Masks passport number (e.g. 'A1234567' -> 'A*****67').
+    Masks passport number (e.g. 'A1234567' -> 'A*****67', 'AN499565' -> 'A*****65').
     """
     if not isinstance(val, str):
         return val
     s = val.strip()
     if not s or "*" in s or "••••" in s:
         return s
-    if len(s) >= 8 and re.match(r"^[A-Z][0-9]{7,8}$", s):
+    if len(s) >= 7 and re.match(r"^[A-Z0-9]{1,2}[0-9]{6,7}$", s.upper()):
         return s[0] + "*" * (len(s) - 3) + s[-2:]
     return s
+
+
+def mask_epic(val: Any) -> Any:
+    """Masks Indian Voter ID / EPIC number (e.g. 'WBD1234567' -> 'WBD****567')."""
+    if not isinstance(val, str):
+        return val
+    s = val.strip()
+    if not s or "*" in s or "••••" in s:
+        return s
+    return re.sub(r"\b([A-Z]{3})(\d{4})(\d{3})\b", r"\1****\3", s)
+
+
+def mask_mrz(val: Any) -> Any:
+    """Masks personal name, document number, and DOB inside ICAO MRZ lines while keeping format header."""
+    if not isinstance(val, str):
+        return val
+    s = val.strip()
+    if not s or s.lower() in ("not detected", "unknown", "—", "none", "n/a"):
+        return s
+
+    def _mask_line(line: str) -> str:
+        clean = line.strip()
+        if len(clean) < 20 or "<" not in clean:
+            return mask_pii_text(clean)
+        if clean.startswith(("P<", "V<", "I<", "A<", "C<")) and len(clean) >= 5:
+            return clean[:5] + re.sub(r"[A-Z0-9]", "*", clean[5:])
+        # Line 2: keep nationality (pos 10:13) and sex (pos 20) if TD3-like, mask document/DOB/expiry digits
+        return re.sub(r"[A-Z0-9]", "*", clean)
+
+    if "|" in s:
+        return " | ".join(_mask_line(part) for part in s.split("|"))
+    return _mask_line(s)
+
+
+def _mask_any_id(val: Any) -> Any:
+    """Applies all structured ID maskers (Aadhaar, PAN, DL, Passport, EPIC) for generic ID fields."""
+    if not isinstance(val, str):
+        return val
+    s = mask_aadhaar(val)
+    s = mask_pan(s)
+    s = mask_driving_license(s)
+    s = mask_epic(s)
+    s = mask_passport(s)
+    return s
+
+
+def _mask_field_by_label(field_label: str, val: Any) -> Any:
+    """Dispatches field-appropriate PII masking based on field key/label."""
+    label = (field_label or "").lower()
+    if label in ("aadhaar_number", "aadhaar", "national_id") or "aadhaar" in label or "national id" in label:
+        return mask_aadhaar(val)
+    if label in ("id_number",):
+        return _mask_any_id(val)
+    if label in ("pan_number", "pan") or "pan" in label:
+        return mask_pan(val)
+    if label in ("licence_number", "license_number", "driving_license_number", "dl_number") or any(k in label for k in ("licence", "license", "dl")):
+        return mask_driving_license(val)
+    if label in ("passport_number", "passport") or "passport" in label:
+        return mask_passport(val)
+    if label in ("epic_number", "voter_id") or "epic" in label or "voter" in label:
+        return mask_epic(val)
+    if label == "mrz":
+        return mask_mrz(val)
+    if label in ("name", "father_name", "mother_name", "spouse_name", "holder_name", "full_name", "elector_name", "relation_name") or "name" in label:
+        return mask_name(val)
+    if label in ("dob", "date_of_birth", "birth_date", "dob_or_age") or "dob" in label or "birth" in label:
+        return mask_dob(val)
+    return mask_pii_text(val)
 
 
 def mask_pii_text(text: Any) -> Any:
@@ -200,7 +268,33 @@ def mask_pii_text(text: Any) -> Any:
         text
     )
 
+    # 4. Voter ID / EPIC numbers (3 uppercase letters + 7 digits)
+    text = re.sub(r"\b([A-Z]{3})(\d{4})(\d{3})\b", r"\1****\3", text)
+
+    # 5. ICAO MRZ lines embedded in freeform text
+    text = re.sub(
+        r"\b([PVIAC]<[A-Z]{3})([A-Z0-9<]{15,})",
+        lambda m: m.group(1) + re.sub(r"[A-Z0-9]", "*", m.group(2)),
+        text
+    )
+
     return text
+
+
+def _sanitize_field_list(items: Any) -> None:
+    """In-place PII scrubbing for lists of field check dicts."""
+    if not isinstance(items, list):
+        return
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("field", ""))
+        if "value" in item:
+            item["value"] = _mask_field_by_label(label, item.get("value"))
+        if "raw_value" in item:
+            item["raw_value"] = _mask_field_by_label(label, item.get("raw_value"))
+        if "details" in item:
+            item["details"] = mask_pii_text(item["details"])
 
 
 def sanitize_screening_response(result: Dict[str, Any]) -> Dict[str, Any]:
@@ -213,111 +307,82 @@ def sanitize_screening_response(result: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(result, dict):
         return result
 
-    # Work on a shallow/deep hybrid or deep copy to ensure pipeline integrity
     sanitized = copy.deepcopy(result)
 
     # 1. Sanitize schema_fields
-    if "schema_fields" in sanitized and isinstance(sanitized["schema_fields"], dict):
+    if isinstance(sanitized.get("schema_fields"), dict):
         for field_name, field_data in sanitized["schema_fields"].items():
             if not isinstance(field_data, dict) or "value" not in field_data:
                 continue
-            raw_val = field_data.get("value")
-            name_lower = field_name.lower()
-
-            if name_lower in ("aadhaar_number", "aadhaar", "id_number", "national_id"):
-                field_data["value"] = mask_aadhaar(raw_val)
-            elif name_lower in ("pan_number", "pan"):
-                field_data["value"] = mask_pan(raw_val)
-            elif name_lower in ("licence_number", "license_number", "driving_license_number", "dl_number"):
-                field_data["value"] = mask_driving_license(raw_val)
-            elif name_lower in ("passport_number", "passport"):
-                field_data["value"] = mask_passport(raw_val)
-            elif name_lower in ("name", "father_name", "mother_name", "spouse_name", "holder_name"):
-                field_data["value"] = mask_name(raw_val)
-            elif name_lower in ("dob", "date_of_birth", "birth_date"):
-                field_data["value"] = mask_dob(raw_val)
-            else:
-                field_data["value"] = mask_pii_text(raw_val)
+            field_data["value"] = _mask_field_by_label(field_name, field_data.get("value"))
+            if "raw_value" in field_data:
+                field_data["raw_value"] = _mask_field_by_label(field_name, field_data.get("raw_value"))
 
     # 2. Sanitize structural_checks.field_details
-    if "structural_checks" in sanitized and isinstance(sanitized["structural_checks"], dict):
-        field_details = sanitized["structural_checks"].get("field_details")
-        if isinstance(field_details, list):
-            for item in field_details:
-                if not isinstance(item, dict):
-                    continue
-                val = item.get("value")
-                field_label = str(item.get("field", "")).lower()
-                if "aadhaar" in field_label or "national id" in field_label:
-                    item["value"] = mask_aadhaar(val)
-                elif "pan" in field_label:
-                    item["value"] = mask_pan(val)
-                elif "licence" in field_label or "license" in field_label or "dl" in field_label:
-                    item["value"] = mask_driving_license(val)
-                elif "name" in field_label:
-                    item["value"] = mask_name(val)
-                elif "dob" in field_label or "birth" in field_label:
-                    item["value"] = mask_dob(val)
-                else:
-                    item["value"] = mask_pii_text(val)
+    if isinstance(sanitized.get("structural_checks"), dict):
+        _sanitize_field_list(sanitized["structural_checks"].get("field_details"))
 
     # 3. Sanitize signals.nlp_validation
-    if "signals" in sanitized and isinstance(sanitized["signals"], dict):
+    if isinstance(sanitized.get("signals"), dict):
         nlp_sig = sanitized["signals"].get("nlp_validation")
         if isinstance(nlp_sig, dict):
-            # OCR extracted text
             if "extracted_full_text" in nlp_sig:
                 nlp_sig["extracted_full_text"] = mask_pii_text(nlp_sig["extracted_full_text"])
-
-            # Field checks
-            if "field_checks" in nlp_sig and isinstance(nlp_sig["field_checks"], list):
-                for chk in nlp_sig["field_checks"]:
-                    if not isinstance(chk, dict):
-                        continue
-                    chk_field = str(chk.get("field", "")).lower()
-                    chk_val = chk.get("value")
-                    if "aadhaar" in chk_field or "national id" in chk_field:
-                        chk["value"] = mask_aadhaar(chk_val)
-                    elif "pan" in chk_field:
-                        chk["value"] = mask_pan(chk_val)
-                    elif "licence" in chk_field or "license" in chk_field or "dl" in chk_field:
-                        chk["value"] = mask_driving_license(chk_val)
-                    elif "name" in chk_field:
-                        chk["value"] = mask_name(chk_val)
-                    elif "dob" in chk_field or "birth" in chk_field:
-                        chk["value"] = mask_dob(chk_val)
-                    else:
-                        chk["value"] = mask_pii_text(chk_val)
-
-                    if "details" in chk:
-                        chk["details"] = mask_pii_text(chk["details"])
-
-            # Reasons list
-            if "reasons" in nlp_sig and isinstance(nlp_sig["reasons"], list):
+            _sanitize_field_list(nlp_sig.get("field_checks"))
+            if isinstance(nlp_sig.get("reasons"), list):
                 nlp_sig["reasons"] = [mask_pii_text(r) for r in nlp_sig["reasons"]]
 
     # 4. Sanitize qr_analysis and qr_extracted_number
-    if "qr_extracted_number" in sanitized and sanitized["qr_extracted_number"]:
+    if sanitized.get("qr_extracted_number"):
         sanitized["qr_extracted_number"] = mask_pii_text(sanitized["qr_extracted_number"])
 
-    if "qr_analysis" in sanitized and isinstance(sanitized["qr_analysis"], dict):
+    if isinstance(sanitized.get("qr_analysis"), dict):
         qr = sanitized["qr_analysis"]
-        if "extracted_number" in qr and qr["extracted_number"]:
+        if qr.get("extracted_number"):
             qr["extracted_number"] = mask_pii_text(qr["extracted_number"])
-        if "raw_text" in qr and qr["raw_text"]:
+        if qr.get("raw_text"):
             qr["raw_text"] = mask_pii_text(qr["raw_text"])
 
-    # 5. Sanitize critical_mismatches and critical_triggers
-    if "critical_mismatches" in sanitized and isinstance(sanitized["critical_mismatches"], list):
-        sanitized["critical_mismatches"] = [mask_pii_text(m) for m in sanitized["critical_mismatches"]]
+    # 5. Sanitize list-based explanation/trigger fields
+    for list_key in ("critical_mismatches", "critical_triggers", "tampering_signals"):
+        if isinstance(sanitized.get(list_key), list):
+            sanitized[list_key] = [mask_pii_text(x) for x in sanitized[list_key]]
 
-    if "critical_triggers" in sanitized and isinstance(sanitized["critical_triggers"], list):
-        sanitized["critical_triggers"] = [mask_pii_text(t) for t in sanitized["critical_triggers"]]
+    # 6. Sanitize validation_rules, why_this_verdict, flagged_regions, forensic_decision_debug
+    if isinstance(sanitized.get("validation_rules"), list):
+        for rule in sanitized["validation_rules"]:
+            if isinstance(rule, dict) and "details" in rule:
+                rule["details"] = mask_pii_text(rule["details"])
 
-    # 6. Sanitize field_crop_extractions and field_crop_ocr_metadata if present
+    if isinstance(sanitized.get("why_this_verdict"), dict):
+        why = sanitized["why_this_verdict"]
+        for k in ("cautions", "detected_anomalies", "critical_evidence", "positive_checks"):
+            if isinstance(why.get(k), list):
+                why[k] = [mask_pii_text(x) for x in why[k]]
+        if isinstance(why.get("detector_explanations"), dict):
+            for det in why["detector_explanations"].values():
+                if isinstance(det, dict) and "explanation" in det:
+                    det["explanation"] = mask_pii_text(det["explanation"])
+
+    if isinstance(sanitized.get("flagged_regions"), list):
+        for reg in sanitized["flagged_regions"]:
+            if isinstance(reg, dict) and "reason" in reg:
+                reg["reason"] = mask_pii_text(reg["reason"])
+
+    if isinstance(sanitized.get("forensic_decision_debug"), dict):
+        dbg = sanitized["forensic_decision_debug"]
+        for k in ("triggered_signals", "cautions", "weak_or_uncertain_signals"):
+            if isinstance(dbg.get(k), list):
+                dbg[k] = [mask_pii_text(x) for x in dbg[k]]
+        if isinstance(dbg.get("checksum_result"), dict):
+            _sanitize_field_list(dbg["checksum_result"].get("fields"))
+        if isinstance(dbg.get("regex_field_validation_result"), dict):
+            _sanitize_field_list(dbg["regex_field_validation_result"].get("failed_fields"))
+
+    # 7. Sanitize field_crop_extractions and field_crop_ocr_metadata if present
     for crop_key in ("field_crop_extractions", "field_crop_ocr_metadata"):
-        if crop_key in sanitized and isinstance(sanitized[crop_key], dict):
-            for f_name, c_data in sanitized[crop_key].items():
+        if isinstance(sanitized.get(crop_key), dict):
+            for c_data in sanitized[crop_key].values():
                 if isinstance(c_data, dict) and "text" in c_data:
                     c_data["text"] = mask_pii_text(c_data["text"])
 

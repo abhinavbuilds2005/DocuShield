@@ -12,6 +12,7 @@ Enhanced for Real-World Robustness:
 import cv2
 import numpy as np
 import os
+import re
 from typing import Dict, Any, List, Optional
 
 from backend.nlp.ocr_engine import OCREngine
@@ -56,6 +57,9 @@ class ForensicVerdict(str):
             return True
         return super().__eq__(other)
 
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
 
 def _classify_evidence_strength(score: float) -> str:
     """Canonical evidence strength classification across all detectors and debug reports.
@@ -88,6 +92,61 @@ class DocumentScreeningPipeline:
         self.field_detector = get_field_detector()
         self.pan_field_detector = get_pan_field_detector()
         self.dl_field_detector = get_dl_field_detector()
+        self.qr_detector = cv2.QRCodeDetector()
+
+    def _run_crop_ocr_if_needed(
+        self,
+        crop_entry: Optional[Dict[str, Any]],
+        field_type: str,
+        pattern: str,
+        ocr_result: Dict[str, Any],
+        crop_ocr_records: Dict[str, Any],
+        validator_fn: Optional[Any] = None,
+    ) -> bool:
+        """
+        Runs targeted field-crop OCR ONLY if `full_text` lacks a valid match for `pattern`.
+        Appends recovered text to `ocr_result['full_text']` and returns True if updated.
+        """
+        if not crop_entry or crop_entry.get("crop") is None:
+            return False
+
+        full_text = ocr_result.get("full_text", "")
+        full_match = re.search(pattern, full_text)
+        if full_match:
+            if validator_fn is None:
+                return False
+            try:
+                val_res = validator_fn(full_match.group(1))
+                if bool(val_res[0] if isinstance(val_res, tuple) else val_res):
+                    return False
+            except Exception:
+                pass
+
+        c_img = crop_entry["crop"]
+        if c_img.shape[0] < 12 or c_img.shape[1] < 35:
+            return False
+
+        c_res = self.ocr_engine.extract_field_crop_text(
+            c_img,
+            field_type=field_type,
+            validator_fn=validator_fn,
+            expected_pattern=pattern,
+            benchmark_mode=False
+        )
+        c_text = c_res.get("text", "")
+        if not c_text:
+            return False
+
+        c_match = re.search(pattern, c_text)
+        extracted = c_match.group(1) if c_match else c_text
+        if validator_fn is not None and not c_match:
+            return False
+
+        crop_ocr_records[field_type] = c_res
+        ocr_result["full_text"] = f"{full_text} {extracted}".strip()
+        ocr_result["crop_assisted"] = True
+        ocr_result["field_crop_extractions"] = crop_ocr_records
+        return True
 
     def screen_document(
         self,
@@ -181,66 +240,16 @@ class DocumentScreeningPipeline:
 
         # Targeted Crop OCR: Only execute on localized field crops if identifier was missed by full OCR
         crop_ocr_records = {}
+        aadhaar_pat = r"\b(\d{4}[\s-]?\d{4}[\s-]?\d{4})\b"
+        pan_pat = r"\b([A-Z]{5}[0-9]{4}[A-Z])\b"
+        dl_pat = r"\b([A-Z]{2}[-\s]?[0-9]{2}[-\s]?[0-9]{4}[-\s]?[0-9]{7})\b"
+
         if not benchmark_mode and field_detection_result.get("field_crops"):
-            import re
-            has_aadhaar_in_full = bool(re.search(r"\b(\d{4}[\s-]?\d{4}[\s-]?\d{4})\b", full_text))
-            has_pan_in_full = bool(re.search(r"\b([A-Z]{5}[0-9]{4}[A-Z])\b", full_text))
-            has_dl_in_full = bool(re.search(r"\b([A-Z]{2}[-\s]?[0-9]{2}[-\s]?[0-9]{4}[-\s]?[0-9]{7})\b", full_text))
-
-            # Aadhaar crop OCR fallback
-            aadhaar_crop = field_detection_result["field_crops"].get("aadhaar_number")
-            if not has_aadhaar_in_full and aadhaar_crop and aadhaar_crop.get("crop") is not None:
-                c_img = aadhaar_crop["crop"]
-                if c_img.shape[0] >= 12 and c_img.shape[1] >= 35:
-                    c_res = self.ocr_engine.extract_field_crop_text(
-                        c_img,
-                        field_type="aadhaar_number",
-                        expected_pattern=r"\b(\d{4}[\s-]?\d{4}[\s-]?\d{4})\b",
-                        benchmark_mode=False
-                    )
-                    if c_res.get("text"):
-                        crop_ocr_records["aadhaar_number"] = c_res
-                        ocr_result["full_text"] = f"{ocr_result.get('full_text', '')} {c_res['text']}".strip()
-                        ocr_result["crop_assisted"] = True
-
-            # PAN crop OCR fallback
-            pan_crop = field_detection_result["field_crops"].get("pan_number")
-            if not has_pan_in_full and pan_crop and pan_crop.get("crop") is not None:
-                c_img = pan_crop["crop"]
-                if c_img.shape[0] >= 12 and c_img.shape[1] >= 35:
-                    from backend.nlp.field_validator import validate_pan_format
-                    c_res = self.ocr_engine.extract_field_crop_text(
-                        c_img,
-                        field_type="pan_number",
-                        validator_fn=validate_pan_format,
-                        expected_pattern=r"\b([A-Z]{5}[0-9]{4}[A-Z])\b",
-                        benchmark_mode=False
-                    )
-                    if c_res.get("text"):
-                        crop_ocr_records["pan_number"] = c_res
-                        ocr_result["full_text"] = f"{ocr_result.get('full_text', '')} {c_res['text']}".strip()
-                        ocr_result["crop_assisted"] = True
-
-            # DL crop OCR fallback
-            dl_crop = field_detection_result["field_crops"].get("licence_number")
-            if not has_dl_in_full and dl_crop and dl_crop.get("crop") is not None:
-                c_img = dl_crop["crop"]
-                if c_img.shape[0] >= 12 and c_img.shape[1] >= 35:
-                    from backend.nlp.field_validator import validate_dl_format
-                    c_res = self.ocr_engine.extract_field_crop_text(
-                        c_img,
-                        field_type="licence_number",
-                        validator_fn=validate_dl_format,
-                        expected_pattern=r"\b([A-Z]{2}[-\s]?[0-9]{2}[-\s]?[0-9]{4}[-\s]?[0-9]{7})\b",
-                        benchmark_mode=False
-                    )
-                    if c_res.get("text"):
-                        crop_ocr_records["licence_number"] = c_res
-                        ocr_result["full_text"] = f"{ocr_result.get('full_text', '')} {c_res['text']}".strip()
-                        ocr_result["crop_assisted"] = True
-
-            if crop_ocr_records:
-                ocr_result["field_crop_extractions"] = crop_ocr_records
+            from backend.nlp.field_validator import validate_pan_format, validate_dl_format
+            crops = field_detection_result["field_crops"]
+            self._run_crop_ocr_if_needed(crops.get("aadhaar_number"), "aadhaar_number", aadhaar_pat, ocr_result, crop_ocr_records)
+            self._run_crop_ocr_if_needed(crops.get("pan_number"), "pan_number", pan_pat, ocr_result, crop_ocr_records, validator_fn=validate_pan_format)
+            self._run_crop_ocr_if_needed(crops.get("licence_number"), "licence_number", dl_pat, ocr_result, crop_ocr_records, validator_fn=validate_dl_format)
 
         nlp_result = self.field_validator.validate(ocr_result, user_selected_type=document_type)
 
@@ -248,59 +257,26 @@ class DocumentScreeningPipeline:
         detected_doc_type = nlp_result.get("document_type", "unknown")
         if detected_doc_type == "pan" and not is_explicit_pan and use_field_detector:
             try:
+                from backend.nlp.field_validator import validate_pan_format
                 pan_res = self.pan_field_detector.detect_fields(img_bgr)
                 field_detection_result = pan_res
-                # Attempt crop-assisted OCR if PAN was missed in full-image text
-                p_crop = pan_res.get("field_crops", {}).get("pan_number")
-                if p_crop and p_crop.get("crop") is not None and not benchmark_mode:
-                    c_img = p_crop["crop"]
-                    if c_img.shape[0] >= 12 and c_img.shape[1] >= 35:
-                        from backend.nlp.field_validator import validate_pan_format
-                        c_res = self.ocr_engine.extract_field_crop_text(
-                            c_img,
-                            field_type="pan_number",
-                            validator_fn=validate_pan_format,
-                            expected_pattern=r"\b([A-Z]{5}[0-9]{4}[A-Z])\b",
-                            benchmark_mode=False
-                        )
-                        if c_res.get("text"):
-                            p_match = re.search(r"\b([A-Z]{5}[0-9]{4}[A-Z])\b", c_res.get("text", ""))
-                            full_match = re.search(r"\b([A-Z]{5}[0-9]{4}[A-Z])\b", ocr_result.get("full_text", ""))
-                            if p_match and (not full_match or not validate_pan_format(full_match.group(1))[0]):
-                                ocr_result["full_text"] = f"{ocr_result.get('full_text', '')} {p_match.group(1)}".strip()
-                                ocr_result["crop_assisted"] = True
-                                crop_ocr_records["pan_number"] = c_res
-                                ocr_result["field_crop_extractions"] = crop_ocr_records
-                                nlp_result = self.field_validator.validate(ocr_result, user_selected_type=document_type)
+                if not benchmark_mode and self._run_crop_ocr_if_needed(
+                    pan_res.get("field_crops", {}).get("pan_number"),
+                    "pan_number", pan_pat, ocr_result, crop_ocr_records, validator_fn=validate_pan_format
+                ):
+                    nlp_result = self.field_validator.validate(ocr_result, user_selected_type=document_type)
             except Exception as pan_err:
                 print(f"[FUSION WARNING] Post-classification PAN field detector error: {pan_err}")
         elif detected_doc_type in ("driving_license", "dl") and not is_explicit_dl and use_field_detector:
             try:
+                from backend.nlp.field_validator import validate_dl_format
                 dl_res = self.dl_field_detector.detect_fields(img_bgr)
                 field_detection_result = dl_res
-                # Attempt crop-assisted OCR if DL number was missed in full-image text
-                d_crop = dl_res.get("field_crops", {}).get("licence_number")
-                if d_crop and d_crop.get("crop") is not None and not benchmark_mode:
-                    c_img = d_crop["crop"]
-                    if c_img.shape[0] >= 12 and c_img.shape[1] >= 35:
-                        from backend.nlp.field_validator import validate_dl_format
-                        c_res = self.ocr_engine.extract_field_crop_text(
-                            c_img,
-                            field_type="licence_number",
-                            validator_fn=validate_dl_format,
-                            expected_pattern=r"\b([A-Z]{2}[-\s]?[0-9]{2}[-\s]?[0-9]{4}[-\s]?[0-9]{7})\b",
-                            benchmark_mode=False
-                        )
-                        if c_res.get("text"):
-                            dl_pattern = r"\b([A-Z]{2}[-\s]?[0-9]{2}[-\s]?[0-9]{4}[-\s]?[0-9]{7})\b"
-                            d_match = re.search(dl_pattern, c_res.get("text", ""))
-                            full_match = re.search(dl_pattern, ocr_result.get("full_text", ""))
-                            if d_match and (not full_match or not validate_dl_format(full_match.group(1))[0]):
-                                ocr_result["full_text"] = f"{ocr_result.get('full_text', '')} {d_match.group(1)}".strip()
-                                ocr_result["crop_assisted"] = True
-                                crop_ocr_records["licence_number"] = c_res
-                                ocr_result["field_crop_extractions"] = crop_ocr_records
-                                nlp_result = self.field_validator.validate(ocr_result, user_selected_type=document_type)
+                if not benchmark_mode and self._run_crop_ocr_if_needed(
+                    dl_res.get("field_crops", {}).get("licence_number"),
+                    "licence_number", dl_pat, ocr_result, crop_ocr_records, validator_fn=validate_dl_format
+                ):
+                    nlp_result = self.field_validator.validate(ocr_result, user_selected_type=document_type)
             except Exception as dl_err:
                 print(f"[FUSION WARNING] Post-classification DL field detector error: {dl_err}")
         elif detected_doc_type not in ("aadhaar", "national_id", "pan", "driving_license", "dl"):
@@ -315,12 +291,10 @@ class DocumentScreeningPipeline:
                 }
 
         # QR Code Extraction for Machine-Readable Cross-Field Validation
-        qr_detector = cv2.QRCodeDetector()
-        qr_text, qr_points, _ = qr_detector.detectAndDecode(img_bgr)
+        qr_text, qr_points, _ = self.qr_detector.detectAndDecode(img_bgr)
         qr_matrix_detected = qr_points is not None and len(qr_points) > 0
         qr_extracted_number = None
         if qr_text:
-            import re
             qr_digits_match = re.search(r"\b(\d{4}[\s-]?\d{4}[\s-]?\d{4})\b", qr_text)
             if qr_digits_match:
                 qr_extracted_number = re.sub(r"\D", "", qr_digits_match.group(1))
@@ -460,7 +434,6 @@ class DocumentScreeningPipeline:
 
         # Check printed Aadhaar number vs QR extracted number
         printed_aadhaar_digits = None
-        import re
         for f in nlp_result.get("fields", []):
             if "aadhaar" in f.get("field", "").lower() or "national id" in f.get("field", "").lower():
                 val = f.get("value", "")
@@ -541,6 +514,13 @@ class DocumentScreeningPipeline:
         elif uncertain_fields:
             reasons = [f"{f['field']}: {f.get('details', 'Low OCR clarity')}" for f in uncertain_fields]
             caut_text = f"Field validation inconclusive due to low OCR clarity ({'; '.join(reasons)})"
+            cautions.append(caut_text)
+            level2_weak_signals.append(caut_text)
+            field_status = "WEAK"
+            field_level_name = "LEVEL 2: WEAK FORENSIC ANOMALY"
+            field_expl = caut_text
+        elif len(passed_fields) == 0 or nlp_result.get("document_type", "unknown") == "unknown":
+            caut_text = "Document category or identity credential fields could not be reliably extracted for deterministic verification"
             cautions.append(caut_text)
             level2_weak_signals.append(caut_text)
             field_status = "WEAK"
@@ -889,13 +869,26 @@ class DocumentScreeningPipeline:
             f.get("status") == "UNCERTAIN" and f.get("is_unverifiable_due_to_ocr")
             for f in nlp_result.get("fields", [])
         )
+        has_inconclusive_mrz = (
+            nlp_result.get("document_type") == "passport" and
+            any("Passport MRZ Check Digits" in f.get("field", "") and f.get("status") in ("WARNING", "UNCERTAIN") for f in nlp_result.get("fields", []))
+        )
+        is_unclassified_or_empty = (
+            nlp_result.get("document_type", "unknown") == "unknown" or
+            ocr_token_count == 0
+        )
 
         # Inconclusive evidence condition: low reliability with no definitive fraud proof
         is_evidence_inconclusive = (
             not is_strongly_suspected and
             len(level5_deterministic_signals) == 0 and
             len(level4_strong_signals) == 0 and
-            (is_quality_very_low or (has_unverifiable_critical_field and avg_ocr_conf < 0.50))
+            (
+                is_quality_very_low or
+                is_unclassified_or_empty or
+                has_inconclusive_mrz or
+                (has_unverifiable_critical_field and avg_ocr_conf < 0.50)
+            )
         )
 
         if is_evidence_inconclusive:
@@ -909,17 +902,6 @@ class DocumentScreeningPipeline:
         risk_score = round(max(0.0, min(100.0, 100.0 - fused_score)), 1)
 
         # Determine Categorical Status & Separate Forensic Dimensions
-        # Dimension 1: Official Verification (Not performed by image heuristics alone)
-        official_verification_result = {
-            "status": "NOT_PERFORMED",
-            "verified": False,
-            "provider": None,
-            "explanation": "Image-based screening cannot independently confirm official authenticity without authorized government verification (e.g. UIDAI / DigiLocker API)."
-        }
-
-        # Dimension 2: Structural Checks
-        structural_pass = (score_nlp >= 75.0) and (not deterministic_fails) and (not any(f.get("status") == "FAIL" for f in failed_fields))
-
         # Dimension 3: Categorical Status Selection
         legacy_verdict = None
         if is_evidence_inconclusive or diagnostic_status == "INSUFFICIENT_EVIDENCE":
@@ -1086,11 +1068,6 @@ class DocumentScreeningPipeline:
             "detector_explanations": detector_evidence
         }
 
-        # Privacy / PII Masking helper (deterministic, idempotent, field-aware)
-        def _mask_pii(val: Any) -> Any:
-            return mask_pii_text(val)
-
-
         risk_level = "LOW" if risk_score <= 20 else ("MEDIUM" if risk_score <= 50 else "HIGH")
         screening_conf = round(condition.get("reliability_score", 1.0) * (avg_ocr_conf if ocr_token_count > 0 else 0.90), 4)
 
@@ -1117,7 +1094,7 @@ class DocumentScreeningPipeline:
                 {
                     "field": f.get("field"),
                     "status": f.get("status"),
-                    "value": _mask_pii(f.get("value", ""))
+                    "value": mask_pii_text(f.get("value", ""))
                 }
                 for f in nlp_result.get("fields", [])
             ]
@@ -1234,12 +1211,12 @@ class DocumentScreeningPipeline:
             "tampering_signals": tampering_signals,
             "critical_mismatches": critical_mismatches,
             "qr_mismatch_detected": qr_mismatch_detected,
-            "qr_extracted_number": _mask_pii(qr_extracted_number) if qr_extracted_number else None,
+            "qr_extracted_number": mask_pii_text(qr_extracted_number) if qr_extracted_number else None,
             "qr_state": qr_state,
             "qr_analysis": {
                 "status": qr_state,
                 "raw_text": qr_text if qr_text else None,
-                "extracted_number": _mask_pii(qr_extracted_number) if qr_extracted_number else None,
+                "extracted_number": mask_pii_text(qr_extracted_number) if qr_extracted_number else None,
                 "cross_field_match": (not qr_mismatch_detected) if (qr_extracted_number and printed_aadhaar_digits) else None,
                 "cryptographically_verified": False,
                 "disclaimer": "Cryptographic signature verification against issuing authority public key is not performed."
@@ -1336,7 +1313,7 @@ class DocumentScreeningPipeline:
             },
             "sih_evidence": {
                 "overall_risk_score": risk_score,
-                "risk_level": "LOW" if risk_score <= 20 else ("MEDIUM" if risk_score <= 50 else "HIGH"),
+                "risk_level": risk_level,
                 "verdict": verdict,
                 "evidence": [
                     {

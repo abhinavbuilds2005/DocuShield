@@ -1,6 +1,6 @@
 {
   "total_documents": 20,
-  "elapsed_seconds": 5.93,
+  "elapsed_seconds": 3.28,
   "benchmark_mode": "sidecar_ocr",
   "dataset_composition": {
     "genuine": 9,
@@ -9,20 +9,20 @@
   },
   "qualification": "Results from 20-document synthetic benchmark (with sidecar OCR for controlled testing). This is NOT a claim of real-world accuracy.",
   "metrics": {
-    "accuracy": 55.0,
-    "precision": 55.0,
-    "recall": 100.0,
-    "f1_score": 70.97,
-    "true_positives": 11,
-    "true_negatives": 0,
-    "false_positives": 9,
-    "false_negatives": 0
+    "accuracy": 90.0,
+    "precision": 100.0,
+    "recall": 81.82,
+    "f1_score": 90.0,
+    "true_positives": 9,
+    "true_negatives": 9,
+    "false_positives": 0,
+    "false_negatives": 2
   },
   "confusion_matrix": {
-    "TP": 11,
-    "TN": 0,
-    "FP": 9,
-    "FN": 0
+    "TP": 9,
+    "TN": 9,
+    "FP": 0,
+    "FN": 2
   },
   "details": [
     {
@@ -127,7 +127,7 @@
         "suspicious_threshold": 50.0,
         "rule": "score >= 80.0 (risk <= 20.0) -> AUTHENTIC; 50.0 <= score < 80.0 -> SUSPICIOUS; score < 50.0 -> FLAGGED / TAMPERED"
       },
-      "classification_status": "FALSE_POSITIVE",
+      "classification_status": "CORRECT_GENUINE",
       "tampering_types": [],
       "flagged_regions_count": 0,
       "critical_triggers": [],
@@ -462,7 +462,7 @@
         "suspicious_threshold": 50.0,
         "rule": "score >= 80.0 (risk <= 20.0) -> AUTHENTIC; 50.0 <= score < 80.0 -> SUSPICIOUS; score < 50.0 -> FLAGGED / TAMPERED"
       },
-      "classification_status": "FALSE_POSITIVE",
+      "classification_status": "CORRECT_GENUINE",
       "tampering_types": [],
       "flagged_regions_count": 0,
       "critical_triggers": [],
@@ -701,7 +701,7 @@
         "suspicious_threshold": 50.0,
         "rule": "score >= 80.0 (risk <= 20.0) -> AUTHENTIC; 50.0 <= score < 80.0 -> SUSPICIOUS; score < 50.0 -> FLAGGED / TAMPERED"
       },
-      "classification_status": "FALSE_POSITIVE",
+      "classification_status": "CORRECT_GENUINE",
       "tampering_types": [],
       "flagged_regions_count": 0,
       "critical_triggers": [],
@@ -759,7 +759,7 @@
           }
         ],
         "reasons": [
-          "Uncertain date entry: '31/02/1988' has low OCR clarity (0.54 < 0.65)"
+          "Uncertain date entry: '31/02/1988' has low OCR clarity (0.54 < 0.60)"
         ]
       },
       "ela_score_evidence": {
@@ -963,7 +963,7 @@
         "suspicious_threshold": 50.0,
         "rule": "score >= 80.0 (risk <= 20.0) -> AUTHENTIC; 50.0 <= score < 80.0 -> SUSPICIOUS; score < 50.0 -> FLAGGED / TAMPERED"
       },
-      "classification_status": "CORRECT_DETECTION",
+      "classification_status": "FALSE_NEGATIVE",
       "tampering_types": [
         "copy_move_cloning"
       ],
@@ -1091,7 +1091,7 @@
         "suspicious_threshold": 50.0,
         "rule": "score >= 80.0 (risk <= 20.0) -> AUTHENTIC; 50.0 <= score < 80.0 -> SUSPICIOUS; score < 50.0 -> FLAGGED / TAMPERED"
       },
-      "classification_status": "FALSE_POSITIVE",
+      "classification_status": "CORRECT_GENUINE",
       "tampering_types": [],
       "flagged_regions_count": 0,
       "critical_triggers": [],
@@ -1101,25 +1101,24 @@
       "document_id": "mock_pan_05_tampered_regex.png",
       "filename": "mock_pan_05_tampered_regex.png",
       "ground_truth_label": "TAMPERED",
-      "final_prediction": "STRUCTURALLY_VALID_UNVERIFIED",
-      "final_risk_fraud_score": 0.5,
-      "authenticity_score": 99.5,
+      "final_prediction": "INVALID",
+      "final_risk_fraud_score": 42.0,
+      "authenticity_score": 58.0,
       "ocr_extraction_status": "SUCCESS",
       "ocr_confidence": 0.9728,
       "field_validation_checksum_results": {
-        "document_type": "voter_id",
-        "score": 100,
-        "evidence_strength": "CLEAN",
+        "document_type": "pan",
+        "score": 60,
+        "evidence_strength": "STRONG",
         "fields": [
           {
-            "field": "Voter ID / EPIC Number",
+            "field": "Permanent Account Number (PAN)",
             "value": "ABC9999999",
-            "raw_value": "ABC9999999",
-            "status": "PASS",
-            "details": "EPIC format compatible (3 letters + 7 digits: ABC9999999)",
+            "status": "FAIL",
+            "details": "Deterministic Tax ID Format Failure: Does not match 10-character alphanumeric structure (ABCDE****F) (field confidence: 0.99)",
             "field_ocr_confidence": 0.99,
             "is_deterministic": true,
-            "evidence_level": "CLEAN"
+            "evidence_level": "STRONG"
           },
           {
             "field": "Detected Dates",
@@ -1128,7 +1127,9 @@
             "details": "Parsed 1 chronological date(s) successfully"
           }
         ],
-        "reasons": []
+        "reasons": [
+          "Deterministic Tax ID Format Failure: Does not match 10-character alphanumeric structure (ABCDE****F) (field confidence: 0.99)"
+        ]
       },
       "ela_score_evidence": {
         "score": 98.0,
@@ -1160,9 +1161,9 @@
       "fusion_contributions": {
         "nlp": {
           "weight": 0.3,
-          "raw_score": 100,
-          "weighted_score": 30.0,
-          "evidence_strength": "CLEAN"
+          "raw_score": 60,
+          "weighted_score": 18.0,
+          "evidence_strength": "STRONG"
         },
         "ela": {
           "weight": 0.25,
@@ -1188,11 +1189,11 @@
           "weighted_score": 10.0,
           "evidence_strength": "CLEAN"
         },
-        "base_weighted_sum": 99.5,
+        "base_weighted_sum": 87.5,
         "penalties_applied": [
-          "All forensic layers clean and consistent -> AUTHENTIC"
+          "Single deterministic integrity failure -> Document strongly suspected tampered (Score capped at SUSPICIOUS)"
         ],
-        "diagnostic_status": "CLEAN"
+        "diagnostic_status": "DOCUMENT_STRONGLY_SUSPECTED_TAMPERED"
       },
       "final_decision_threshold": {
         "authenticity_threshold": 80.0,
@@ -1204,8 +1205,10 @@
       "tampering_types": [
         "regex_format_violation"
       ],
-      "flagged_regions_count": 0,
-      "critical_triggers": [],
+      "flagged_regions_count": 1,
+      "critical_triggers": [
+        "Deterministic checksum/format failure: Permanent Account Number (PAN): Deterministic Tax ID Format Failure: Does not match 10-character alphanumeric structure (ABCDE****F) (field confidence: 0.99)"
+      ],
       "ocr_engine": "sidecar"
     },
     {
@@ -1224,9 +1227,9 @@
         "fields": [
           {
             "field": "Driving Licence Number Format",
-            "value": "DL-14***********",
+            "value": "DL14***********",
             "status": "PASS",
-            "details": "Valid licence structure (DL-14***********)",
+            "details": "Valid licence structure (DL14***********)",
             "field_ocr_confidence": 0.99,
             "is_deterministic": true,
             "evidence_level": "CLEAN"
@@ -1327,7 +1330,7 @@
         "suspicious_threshold": 50.0,
         "rule": "score >= 80.0 (risk <= 20.0) -> AUTHENTIC; 50.0 <= score < 80.0 -> SUSPICIOUS; score < 50.0 -> FLAGGED / TAMPERED"
       },
-      "classification_status": "FALSE_POSITIVE",
+      "classification_status": "CORRECT_GENUINE",
       "tampering_types": [],
       "flagged_regions_count": 0,
       "critical_triggers": [],
@@ -1349,9 +1352,9 @@
         "fields": [
           {
             "field": "Driving Licence Number Format",
-            "value": "DL-14***********",
+            "value": "DL14***********",
             "status": "PASS",
-            "details": "Valid licence structure (DL-14***********)",
+            "details": "Valid licence structure (DL14***********)",
             "field_ocr_confidence": 0.99,
             "is_deterministic": true,
             "evidence_level": "CLEAN"
@@ -1483,9 +1486,9 @@
         "fields": [
           {
             "field": "Driving Licence Number Format",
-            "value": "DL-14***********",
+            "value": "DL14***********",
             "status": "PASS",
-            "details": "Valid licence structure (DL-14***********)",
+            "details": "Valid licence structure (DL14***********)",
             "field_ocr_confidence": 0.99,
             "is_deterministic": true,
             "evidence_level": "CLEAN"
@@ -1586,7 +1589,7 @@
         "suspicious_threshold": 50.0,
         "rule": "score >= 80.0 (risk <= 20.0) -> AUTHENTIC; 50.0 <= score < 80.0 -> SUSPICIOUS; score < 50.0 -> FLAGGED / TAMPERED"
       },
-      "classification_status": "CORRECT_DETECTION",
+      "classification_status": "FALSE_NEGATIVE",
       "tampering_types": [
         "vehicle_category_splice",
         "font_discrepancy"
@@ -1611,9 +1614,9 @@
         "fields": [
           {
             "field": "Driving Licence Number Format",
-            "value": "KL-07***********",
+            "value": "KL07***********",
             "status": "PASS",
-            "details": "Valid licence structure (KL-07***********)",
+            "details": "Valid licence structure (KL07***********)",
             "field_ocr_confidence": 0.99,
             "is_deterministic": true,
             "evidence_level": "CLEAN"
@@ -1714,7 +1717,7 @@
         "suspicious_threshold": 50.0,
         "rule": "score >= 80.0 (risk <= 20.0) -> AUTHENTIC; 50.0 <= score < 80.0 -> SUSPICIOUS; score < 50.0 -> FLAGGED / TAMPERED"
       },
-      "classification_status": "FALSE_POSITIVE",
+      "classification_status": "CORRECT_GENUINE",
       "tampering_types": [],
       "flagged_regions_count": 0,
       "critical_triggers": [],
@@ -1736,9 +1739,9 @@
         "fields": [
           {
             "field": "Driving Licence Number Format",
-            "value": "KL-07***********",
+            "value": "KL07***********",
             "status": "PASS",
-            "details": "Valid licence structure (KL-07***********)",
+            "details": "Valid licence structure (KL07***********)",
             "field_ocr_confidence": 0.99,
             "is_deterministic": true,
             "evidence_level": "CLEAN"
@@ -1978,7 +1981,7 @@
         "suspicious_threshold": 50.0,
         "rule": "score >= 80.0 (risk <= 20.0) -> AUTHENTIC; 50.0 <= score < 80.0 -> SUSPICIOUS; score < 50.0 -> FLAGGED / TAMPERED"
       },
-      "classification_status": "FALSE_POSITIVE",
+      "classification_status": "CORRECT_GENUINE",
       "tampering_types": [],
       "flagged_regions_count": 0,
       "critical_triggers": [],
@@ -2217,7 +2220,7 @@
         "suspicious_threshold": 50.0,
         "rule": "score >= 80.0 (risk <= 20.0) -> AUTHENTIC; 50.0 <= score < 80.0 -> SUSPICIOUS; score < 50.0 -> FLAGGED / TAMPERED"
       },
-      "classification_status": "FALSE_POSITIVE",
+      "classification_status": "CORRECT_GENUINE",
       "tampering_types": [],
       "flagged_regions_count": 0,
       "critical_triggers": [],
@@ -2369,9 +2372,9 @@
         "fields": [
           {
             "field": "Driving Licence Number Format",
-            "value": "PB-02***********",
+            "value": "PB02***********",
             "status": "PASS",
-            "details": "Valid licence structure (PB-02***********)",
+            "details": "Valid licence structure (PB02***********)",
             "field_ocr_confidence": 0.99,
             "is_deterministic": true,
             "evidence_level": "CLEAN"
@@ -2472,7 +2475,7 @@
         "suspicious_threshold": 50.0,
         "rule": "score >= 80.0 (risk <= 20.0) -> AUTHENTIC; 50.0 <= score < 80.0 -> SUSPICIOUS; score < 50.0 -> FLAGGED / TAMPERED"
       },
-      "classification_status": "FALSE_POSITIVE",
+      "classification_status": "CORRECT_GENUINE",
       "tampering_types": [],
       "flagged_regions_count": 0,
       "critical_triggers": [],

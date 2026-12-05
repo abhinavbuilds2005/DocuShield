@@ -104,7 +104,7 @@ class FontAlignmentForensics:
                     # Static template labels (e.g. PASSPORT, PASZPORT, REPUBLIC) are pre-printed and never splices
                     if is_static_document_title(tok_text):
                         pass
-                    elif len(tok_text) >= 3 and bw >= 35 and bh >= 10:
+                    elif len(tok_text) >= 3 and bw >= 24 and bh >= 10:
                         # Check if there are neighboring OCR tokens immediately above or below this token
                         # that would contaminate boundary gradient sampling with adjacent letter strokes
                         has_adjacent_token_above = False

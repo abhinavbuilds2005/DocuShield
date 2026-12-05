@@ -20,6 +20,7 @@ SECURITY:
 
 import os
 import io
+import re
 import json
 import base64
 import tempfile
@@ -57,17 +58,25 @@ WEBP_MARKER = b'WEBP'
 # ---------------------------------------------------------------------------
 # App & CORS
 # ---------------------------------------------------------------------------
+IS_PRODUCTION = os.environ.get("ENVIRONMENT", "").lower() == "production" or \
+                os.environ.get("DOCUSHIELD_ENV", "").lower() == "production" or \
+                os.environ.get("RENDER", "").lower() == "true"
+
 app = FastAPI(
     title="Fake Identity & Document Screening System",
     description="Multimodal NLP & Image Forensics Tampering Detection API (SIH 2026 SIH26188)",
-    version="2.0.0"
+    version="2.0.0",
+    docs_url=None if IS_PRODUCTION else "/docs",
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json",
 )
 
 # ---------------------------------------------------------------------------
 # Production-safe CORS Configuration:
 # - Default: localhost dev origins only (safe for local development)
 # - Override via ALLOWED_ORIGINS env var (comma-separated domains)
-# - Rejects wildcard '*' in production mode
+# - Auto-includes RENDER_EXTERNAL_URL when running on Render
+# - Rejects wildcard '*' in production mode and avoids open regex wildcards
 # ---------------------------------------------------------------------------
 _CORS_DEFAULT = "http://localhost:5173,http://localhost:3000,http://127.0.0.1:5173,http://127.0.0.1:3000"
 
@@ -96,10 +105,6 @@ def parse_allowed_origins(raw_origins: Optional[str]) -> list:
     return origins
 
 
-IS_PRODUCTION = os.environ.get("ENVIRONMENT", "").lower() == "production" or \
-                os.environ.get("DOCUSHIELD_ENV", "").lower() == "production" or \
-                os.environ.get("RENDER", "").lower() == "true"
-
 ALLOWED_ORIGINS = parse_allowed_origins(os.environ.get("ALLOWED_ORIGINS"))
 
 if "*" in ALLOWED_ORIGINS:
@@ -123,11 +128,24 @@ else:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=ALLOWED_ORIGINS,
-        allow_origin_regex=r"https://.*\.onrender\.com",
         allow_credentials=True,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "Accept", "Authorization"],
     )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    """Attaches defensive HTTP security headers to every response."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+    if request.url.path.startswith("/api/screen"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -154,28 +172,64 @@ pipeline = DocumentScreeningPipeline()
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+def _is_within_dir(base_dir: str, target_path: str) -> bool:
+    """Strictly verifies target_path resides inside base_dir without sibling-prefix bypass."""
+    base_real = os.path.realpath(base_dir)
+    target_real = os.path.realpath(target_path)
+    try:
+        return os.path.commonpath([base_real, target_real]) == base_real
+    except ValueError:
+        return False
+
+
+def _sanitize_filename(filename: Optional[str], fallback: str = "upload") -> str:
+    """Strips directory components and unsafe characters from user-supplied filenames."""
+    base = os.path.basename((filename or "").replace("\\", "/")).strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._\- ]", "_", base)[:120]
+    return cleaned or fallback
+
+
 def _validate_sample_id(sample_id: str) -> str:
     """Validates sample_id against whitelist and returns safe file path."""
-    # Must be in the known ground truth keys
-    if sample_id not in _ALLOWED_SAMPLE_IDS:
+    if not sample_id or "/" in sample_id or "\\" in sample_id or ".." in sample_id or sample_id not in _ALLOWED_SAMPLE_IDS:
         raise HTTPException(
             status_code=404,
-            detail={"error": "SAMPLE_NOT_FOUND", "message": f"Sample '{sample_id}' not found in dataset"}
+            detail={"error": "SAMPLE_NOT_FOUND", "message": "Requested sample not found in dataset"}
         )
-    # Defense-in-depth: resolve and verify containment
     target = os.path.realpath(os.path.join(DATA_DIR, sample_id))
-    data_real = os.path.realpath(DATA_DIR)
-    if not target.startswith(data_real):
+    if not _is_within_dir(DATA_DIR, target):
         raise HTTPException(
             status_code=400,
             detail={"error": "INVALID_PATH", "message": "Invalid sample path"}
         )
-    if not os.path.exists(target):
+    if not os.path.isfile(target):
         raise HTTPException(
             status_code=404,
-            detail={"error": "SAMPLE_NOT_FOUND", "message": f"Sample file '{sample_id}' does not exist on disk"}
+            detail={"error": "SAMPLE_NOT_FOUND", "message": "Requested sample file does not exist on disk"}
         )
     return target
+
+
+async def _read_upload_limited(upload_file: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    """Reads an UploadFile in bounded chunks to prevent OOM from oversized uploads."""
+    chunks = []
+    total = 0
+    chunk_size = 64 * 1024
+    while True:
+        chunk = await upload_file.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail={
+                    "error": "FILE_TOO_LARGE",
+                    "message": f"File exceeds {max_bytes // (1024 * 1024)} MB limit"
+                }
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _detect_image_format(content: bytes) -> Optional[str]:
@@ -183,7 +237,6 @@ def _detect_image_format(content: bytes) -> Optional[str]:
     for magic, mime in ALLOWED_MIME_MAGIC.items():
         if content[:len(magic)] == magic:
             return mime
-    # Check WebP: RIFF....WEBP
     if (len(content) >= 12
             and content[:4] == WEBP_RIFF_HEADER
             and content[8:12] == WEBP_MARKER):
@@ -194,10 +247,8 @@ def _detect_image_format(content: bytes) -> Optional[str]:
 def _validate_uploaded_image(content: bytes, filename: str) -> str:
     """
     Validates uploaded image content.
-    Returns the detected MIME type on success.
-    Raises HTTPException on failure.
+    Returns the detected MIME type on success; raises HTTPException on failure.
     """
-    # 1. Size check
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(
             status_code=413,
@@ -207,7 +258,6 @@ def _validate_uploaded_image(content: bytes, filename: str) -> str:
             }
         )
 
-    # 2. Magic byte check
     detected_mime = _detect_image_format(content)
     if detected_mime is None:
         raise HTTPException(
@@ -219,14 +269,12 @@ def _validate_uploaded_image(content: bytes, filename: str) -> str:
             }
         )
 
-    # 3. Try opening with PIL to catch corrupt images & decompression bombs
     try:
         img = PILImage.open(io.BytesIO(content))
-        img.verify()  # Verify without fully loading
-        # Re-open to get dimensions (verify() closes the image)
+        img.verify()
         img = PILImage.open(io.BytesIO(content))
         width, height = img.size
-        if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
+        if width <= 0 or height <= 0 or width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
             raise HTTPException(
                 status_code=413,
                 detail={
@@ -237,15 +285,62 @@ def _validate_uploaded_image(content: bytes, filename: str) -> str:
     except HTTPException:
         raise
     except Exception as e:
+        print(f"[IMAGE VALIDATION ERROR] Corrupt upload rejected: {e}")
         raise HTTPException(
             status_code=400,
             detail={
                 "error": "CORRUPT_IMAGE",
-                "message": f"Image file is corrupt or cannot be processed: {str(e)}"
+                "message": "Image file is corrupt or cannot be processed."
             }
         )
 
     return detected_mime
+
+
+def _save_and_downscale_upload(content: bytes, detected_mime: str, max_dim_limit: int) -> str:
+    """Writes validated image bytes to a secure temp file and downscales if needed."""
+    suffix = {
+        'image/jpeg': '.jpg',
+        'image/png': '.png',
+        'image/webp': '.webp',
+    }.get(detected_mime, '.png')
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(content)
+        temp_path = tmp.name
+
+    try:
+        with PILImage.open(temp_path) as p_img:
+            cur_w, cur_h = p_img.size
+            max_dim = max(cur_w, cur_h)
+            if max_dim > max_dim_limit:
+                ratio = float(max_dim_limit) / max_dim
+                new_size = (max(1, int(cur_w * ratio)), max(1, int(cur_h * ratio)))
+                resample_filter = getattr(PILImage, "Resampling", PILImage).LANCZOS
+                resized_img = p_img.resize(new_size, resample=resample_filter)
+                if p_img.mode in ("RGBA", "P") and suffix == ".jpg":
+                    resized_img = resized_img.convert("RGB")
+                resized_img.save(temp_path)
+    except Exception as resize_err:
+        print(f"[RESIZE WARNING] Could not downscale uploaded image: {resize_err}")
+
+    return temp_path
+
+
+def _detector_health_info(getter_fn, extra: Optional[dict] = None) -> dict:
+    """Builds safe health metadata for a vision detector without leaking server paths/traces."""
+    info = dict(extra or {})
+    try:
+        det = getter_fn()
+        has_file = os.path.exists(det.model_path) if hasattr(det, "model_path") else False
+        info.update({
+            "available": bool(det.enabled and has_file),
+            "device": getattr(det, "device_pref", "cpu"),
+        })
+    except Exception as e:
+        print(f"[HEALTH WARNING] Detector status check failed: {e}")
+        info["available"] = False
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -280,50 +375,16 @@ def root(request: Request):
 @app.get("/api/health")
 def health_check():
     """Returns system health and OCR engine availability without forcing heavy neural weights into RAM."""
-    ocr_status = get_ocr_status()
-    try:
-        from backend.vision.field_detector import get_field_detector
-        fd = get_field_detector()
-        has_file = os.path.exists(fd.model_path) if hasattr(fd, "model_path") else False
-        fd_info = {
-            "available": fd.enabled and has_file,
-            "device": getattr(fd, "device_pref", "cpu"),
-            "model_path": getattr(fd, "model_path", "")
-        }
-    except Exception as e:
-        fd_info = {"available": False, "error": str(e)}
-
-    try:
-        from backend.vision.pan_field_detector import get_pan_field_detector
-        pfd = get_pan_field_detector()
-        has_pfd = os.path.exists(pfd.model_path) if hasattr(pfd, "model_path") else False
-        pfd_info = {
-            "available": pfd.enabled and has_pfd,
-            "device": getattr(pfd, "device_pref", "cpu"),
-            "model_path": getattr(pfd, "model_path", "")
-        }
-    except Exception as e:
-        pfd_info = {"available": False, "error": str(e)}
-
-    try:
-        from backend.vision.dl_field_detector import get_dl_field_detector
-        dl_fd = get_dl_field_detector()
-        has_dl = os.path.exists(dl_fd.model_path) if hasattr(dl_fd, "model_path") else False
-        dl_fd_info = {
-            "available": dl_fd.enabled and has_dl,
-            "device": getattr(dl_fd, "device_pref", "cpu"),
-            "model_path": getattr(dl_fd, "model_path", ""),
-            "experimental": True
-        }
-    except Exception as e:
-        dl_fd_info = {"available": False, "error": str(e), "experimental": True}
+    from backend.vision.field_detector import get_field_detector
+    from backend.vision.pan_field_detector import get_pan_field_detector
+    from backend.vision.dl_field_detector import get_dl_field_detector
 
     return {
         "status": "healthy",
-        "ocr": ocr_status,
-        "field_detector": fd_info,
-        "pan_field_detector": pfd_info,
-        "dl_field_detector": dl_fd_info,
+        "ocr": get_ocr_status(),
+        "field_detector": _detector_health_info(get_field_detector),
+        "pan_field_detector": _detector_health_info(get_pan_field_detector),
+        "dl_field_detector": _detector_health_info(get_dl_field_detector, {"experimental": True}),
         "dataset_loaded": len(_ALLOWED_SAMPLE_IDS) > 0,
         "dataset_size": len(_ALLOWED_SAMPLE_IDS)
     }
@@ -410,39 +471,12 @@ async def screen_document(
     try:
         # 1. Process document image
         if file and file.filename:
-            content = await file.read()
+            content = await _read_upload_limited(file, MAX_UPLOAD_BYTES)
             detected_mime = _validate_uploaded_image(content, file.filename)
-
-            ext_map = {
-                'image/jpeg': '.jpg',
-                'image/png': '.png',
-                'image/webp': '.webp',
-            }
-            suffix = ext_map.get(detected_mime, '.png')
-
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(content)
-                temp_path = tmp.name
-
-            # Safe downscaling to prevent memory exhaustion in 512MB RAM
-            try:
-                with PILImage.open(temp_path) as p_img:
-                    cur_w, cur_h = p_img.size
-                    max_dim = max(cur_w, cur_h)
-                    limit = 960 if IS_PRODUCTION else 1280
-                    if max_dim > limit:
-                        ratio = float(limit) / max_dim
-                        new_size = (max(1, int(cur_w * ratio)), max(1, int(cur_h * ratio)))
-                        resample_filter = getattr(PILImage, "Resampling", PILImage).LANCZOS
-                        resized_img = p_img.resize(new_size, resample=resample_filter)
-                        if p_img.mode in ("RGBA", "P") and suffix.lower() in (".jpg", ".jpeg"):
-                            resized_img = resized_img.convert("RGB")
-                        resized_img.save(temp_path)
-            except Exception as resize_err:
-                print(f"[RESIZE WARNING] Could not downscale uploaded image: {resize_err}")
-
+            limit = 960 if IS_PRODUCTION else 1280
+            temp_path = _save_and_downscale_upload(content, detected_mime, limit)
             target_path = temp_path
-            original_filename = file.filename
+            original_filename = _sanitize_filename(file.filename)
 
         elif sample_id:
             target_path = _validate_sample_id(sample_id)
@@ -455,32 +489,9 @@ async def screen_document(
 
         # 2. Process optional live person/selfie image
         if person_image and person_image.filename:
-            p_content = await person_image.read()
+            p_content = await _read_upload_limited(person_image, MAX_UPLOAD_BYTES)
             p_mime = _validate_uploaded_image(p_content, person_image.filename)
-            p_ext = {
-                'image/jpeg': '.jpg',
-                'image/png': '.png',
-                'image/webp': '.webp',
-            }.get(p_mime, '.png')
-
-            with tempfile.NamedTemporaryFile(delete=False, suffix=p_ext) as p_tmp:
-                p_tmp.write(p_content)
-                person_temp_path = p_tmp.name
-
-            try:
-                with PILImage.open(person_temp_path) as p_img:
-                    cur_w, cur_h = p_img.size
-                    max_dim = max(cur_w, cur_h)
-                    if max_dim > 800:
-                        ratio = 800.0 / max_dim
-                        new_size = (max(1, int(cur_w * ratio)), max(1, int(cur_h * ratio)))
-                        resample_filter = getattr(PILImage, "Resampling", PILImage).LANCZOS
-                        resized_img = p_img.resize(new_size, resample=resample_filter)
-                        if p_img.mode in ("RGBA", "P") and p_ext.lower() in (".jpg", ".jpeg"):
-                            resized_img = resized_img.convert("RGB")
-                        resized_img.save(person_temp_path)
-            except Exception as resize_err:
-                print(f"[RESIZE WARNING] Could not downscale person image: {resize_err}")
+            person_temp_path = _save_and_downscale_upload(p_content, p_mime, 800)
 
         # Clean document_type
         clean_doc_type = document_type.strip().lower() if document_type and document_type.strip().lower() != "auto" else None
@@ -497,27 +508,29 @@ async def screen_document(
         # Provide base64 of original document for canvas viewer
         with open(target_path, "rb") as f_img:
             b64_orig = base64.b64encode(f_img.read()).decode('utf-8')
-            mime = "image/jpeg" if target_path.lower().endswith((".jpg", ".jpeg")) else "image/png"
+            lower_p = target_path.lower()
+            mime = "image/jpeg" if lower_p.endswith((".jpg", ".jpeg")) else ("image/webp" if lower_p.endswith(".webp") else "image/png")
             result["original_image_data_uri"] = f"data:{mime};base64,{b64_orig}"
 
         return JSONResponse(content=result)
 
-    except OCRUnavailableError as e:
+    except OCRUnavailableError:
         return JSONResponse(
             status_code=503,
             content={
                 "error": "OCR_UNAVAILABLE",
-                "message": str(e)
+                "message": "No OCR engine is currently available for document screening."
             }
         )
     except HTTPException:
         raise
     except ValueError as e:
+        print(f"[SCREEN VALUE ERROR] {e}")
         return JSONResponse(
             status_code=400,
             content={
                 "error": "INVALID_IMAGE",
-                "message": str(e)
+                "message": "Uploaded image could not be decoded or processed."
             }
         )
     except Exception as e:
@@ -545,50 +558,54 @@ async def screen_document(
 
 @app.get("/api/benchmark")
 def get_benchmark(real_ocr: bool = Query(default=False)):
-    """
-    Executes dataset benchmark evaluation and returns precision, recall, and matrix.
-    
-    Args:
-        real_ocr: If True, uses real OCR only (no sidecar). If False (default),
-                  allows sidecar OCR for controlled benchmark testing.
-    """
+    """Executes dataset benchmark evaluation and returns precision, recall, and matrix."""
     try:
         return run_benchmark(use_real_ocr=real_ocr)
-    except Exception as e:
+    except Exception:
         print(f"[BENCHMARK ERROR] {traceback.format_exc()}")
         return JSONResponse(
             status_code=500,
             content={
                 "error": "BENCHMARK_FAILED",
-                "message": f"Benchmark evaluation failed: {str(e)}"
+                "message": "Benchmark evaluation failed due to an internal error."
             }
         )
+
+
+def _strip_internal_paths(data: dict) -> dict:
+    """Removes local server filesystem paths from batch benchmark JSON responses."""
+    if isinstance(data, dict) and isinstance(data.get("all_records"), list):
+        data = dict(data)
+        data["all_records"] = [{k: v for k, v in rec.items() if k != "full_path"} for rec in data["all_records"]]
+    return data
 
 
 @app.get("/api/benchmark/batch")
 @app.post("/api/benchmark/batch")
 def get_batch_benchmark(rerun: bool = Query(default=False)):
-    r"""
-    Executes or returns cached results of the automated batch test on user datasets
-    (D:\original test data and D:\fake data).
-    """
+    """Returns cached batch benchmark results, or executes live batch test in non-production environments."""
     report_file = os.path.join("reports", "batch_test", "batch_results.json")
     if not rerun and os.path.exists(report_file):
         try:
             with open(report_file, "r", encoding="utf-8") as f:
-                return json.load(f)
+                return _strip_internal_paths(json.load(f))
         except Exception:
             pass
+    if IS_PRODUCTION:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "FORBIDDEN", "message": "Live batch benchmark re-execution is disabled in production."}
+        )
     try:
         from backend.scripts.run_batch_test import run_batch_test
-        return run_batch_test(real_ocr=True)
-    except Exception as e:
+        return _strip_internal_paths(run_batch_test(real_ocr=True))
+    except Exception:
         print(f"[BATCH BENCHMARK ERROR] {traceback.format_exc()}")
         return JSONResponse(
             status_code=500,
             content={
                 "error": "BATCH_BENCHMARK_FAILED",
-                "message": f"Batch benchmark failed: {str(e)}"
+                "message": "Batch benchmark failed due to an internal error."
             }
         )
 
@@ -596,16 +613,13 @@ def get_batch_benchmark(rerun: bool = Query(default=False)):
 @app.get("/api/image/{filename}")
 def get_image(filename: str):
     """Serves a dataset image file directly. Protected against path traversal."""
-    # Whitelist validation
-    if filename not in _ALLOWED_SAMPLE_IDS:
+    if not filename or "/" in filename or "\\" in filename or ".." in filename or filename not in _ALLOWED_SAMPLE_IDS:
         raise HTTPException(
             status_code=404,
             detail={"error": "SAMPLE_NOT_FOUND", "message": "Image not found"}
         )
-    # Defense-in-depth containment check
     path = os.path.realpath(os.path.join(DATA_DIR, filename))
-    data_real = os.path.realpath(DATA_DIR)
-    if not path.startswith(data_real) or not os.path.exists(path):
+    if not _is_within_dir(DATA_DIR, path) or not os.path.isfile(path):
         raise HTTPException(
             status_code=404,
             detail={"error": "SAMPLE_NOT_FOUND", "message": "Image not found"}
@@ -613,17 +627,25 @@ def get_image(filename: str):
     return FileResponse(path)
 
 
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _serve_root_file(filename: str, media_type: str, not_found_msg: str) -> FileResponse:
+    """Safely serves a known presentation asset from the repository root."""
+    file_path = os.path.realpath(os.path.join(_REPO_ROOT, filename))
+    if not _is_within_dir(_REPO_ROOT, file_path) or not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail=not_found_msg)
+    return FileResponse(file_path, media_type=media_type, filename=filename)
+
+
 @app.get("/api/download/pptx")
 @app.get("/download/pptx")
 def download_pptx():
     """Download the final SIH 2026 presentation in PowerPoint (.pptx) format."""
-    file_path = os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(__file__)), "DocuShield_AI_SIH2026_Final_Presentation.pptx"))
-    if not os.path.exists(file_path):
-        raise HTTPException(status_code=404, detail="Presentation file not found.")
-    return FileResponse(
-        file_path,
-        media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        filename="DocuShield_AI_SIH2026_Final_Presentation.pptx"
+    return _serve_root_file(
+        "DocuShield_AI_SIH2026_Final_Presentation.pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "Presentation file not found."
     )
 
 
@@ -631,13 +653,10 @@ def download_pptx():
 @app.get("/download/pdf")
 def download_pdf():
     """Download the final SIH 2026 presentation in PDF format."""
-    file_path = os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(__file__)), "DocuShield_AI_SIH2026_Final_Presentation.pdf"))
-    if not os.path.exists(file_path):
-        raise HTTPException(status_code=404, detail="Presentation PDF not found.")
-    return FileResponse(
-        file_path,
-        media_type="application/pdf",
-        filename="DocuShield_AI_SIH2026_Final_Presentation.pdf"
+    return _serve_root_file(
+        "DocuShield_AI_SIH2026_Final_Presentation.pdf",
+        "application/pdf",
+        "Presentation PDF not found."
     )
 
 
@@ -645,30 +664,25 @@ def download_pdf():
 @app.get("/download/reference-template")
 def download_reference_template():
     """Download the uploaded original reference SIH presentation template."""
-    file_path = os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploaded_reference_sih_template.pdf"))
-    if not os.path.exists(file_path):
-        raise HTTPException(status_code=404, detail="Reference template file not found.")
-    return FileResponse(
-        file_path,
-        media_type="application/pdf",
-        filename="uploaded_reference_sih_template.pdf"
+    return _serve_root_file(
+        "uploaded_reference_sih_template.pdf",
+        "application/pdf",
+        "Reference template file not found."
     )
 
 
 @app.get("/{full_path:path}")
 def serve_spa_catchall(full_path: str, request: Request):
     """Fallback handler to serve static frontend files or index.html for client-side routing."""
-    # Never intercept API or documentation routes
     if full_path.startswith("api/") or full_path in ("docs", "redoc", "openapi.json"):
         raise HTTPException(status_code=404, detail="Endpoint not found")
 
-    # Serve static assets from FRONTEND_DIST if safe and existent
-    static_file = os.path.realpath(os.path.join(FRONTEND_DIST, full_path))
-    dist_real = os.path.realpath(FRONTEND_DIST)
-    if static_file.startswith(dist_real) and os.path.isfile(static_file):
-        return FileResponse(static_file)
+    clean_rel = full_path.lstrip("/\\")
+    if clean_rel and ".." not in clean_rel:
+        static_file = os.path.realpath(os.path.join(FRONTEND_DIST, clean_rel))
+        if _is_within_dir(FRONTEND_DIST, static_file) and os.path.isfile(static_file):
+            return FileResponse(static_file)
 
-    # Only return index.html for browser page navigation
     accept = request.headers.get("accept", "")
     if "text/html" in accept and os.path.exists(FRONTEND_INDEX):
         return FileResponse(FRONTEND_INDEX)

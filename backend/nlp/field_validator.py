@@ -166,6 +166,16 @@ def validate_pan_format(pan_str: str) -> PANValidationResult:
     )
 
 
+def _normalize_dl_ocr(dl_str: str) -> str:
+    """Normalizes separators and optical O/I confusions in the 2-digit RTO code of an Indian DL."""
+    clean = re.sub(r"[\s\-\/]", "", dl_str.strip().upper())
+    if len(clean) >= 13 and clean[:2].isalpha() and clean[4:].isdigit():
+        rto = clean[2:4].replace("O", "0").replace("I", "1")
+        if rto.isdigit():
+            clean = clean[:2] + rto + clean[4:]
+    return clean
+
+
 def validate_dl_format(dl_str: str) -> Tuple[bool, Optional[str]]:
     """
     Validates Indian Driving Licence format with support for multiple spacing and separator styles:
@@ -179,9 +189,7 @@ def validate_dl_format(dl_str: str) -> Tuple[bool, Optional[str]]:
     if not dl_str or not isinstance(dl_str, str):
         return False, "Empty or invalid DL string"
 
-    s = dl_str.strip().upper()
-    # Normalize separators: spaces, hyphens, and slashes
-    clean = re.sub(r"[\s\-\/]", "", s)
+    clean = _normalize_dl_ocr(dl_str)
 
     if len(clean) < 10 or len(clean) > 16:
         return False, f"Invalid DL length ({len(clean)} characters, expected 11-16)"
@@ -493,12 +501,103 @@ def validate_epic_format(epic_str: str) -> Dict[str, Any]:
     }
 
 
+def _normalize_date_str(date_str: str) -> str:
+    """Normalizes OCR punctuation artifacts (such as ',' for '/') in a date token."""
+    return re.sub(r"[.,\-]", "/", date_str.strip())
+
+
+def _extract_all_dates(text: str) -> List[str]:
+    """Extracts candidate DD/MM/YYYY or YYYY/MM/DD date strings, tolerating OCR ',' separators."""
+    if not text:
+        return []
+    raw_matches = re.findall(r"\b(\d{1,2}[./,-]\d{1,2}[./,-]\d{2,4}|\d{4}[./,-]\d{1,2}[./,-]\d{1,2})\b", text)
+    normalized = []
+    for m in raw_matches:
+        # Only keep tokens that look like real dates (either contains '/' '.' '-' or valid 3-part calendar)
+        ok, _, _ = parse_and_validate_date(m)
+        if ok or ("/" in m or "-" in m or "." in m):
+            normalized.append(_normalize_date_str(m) if "," in m else m)
+    return normalized
+
+
+def _extract_labeled_dates(text: str) -> Tuple[str, str, str]:
+    """
+    Extracts (dob, issue_date, expiry_date) preferring explicit adjacent field labels first,
+    then falling back to chronologically sorted unlabeled dates without ever duplicating
+    a single date across both issue_date and expiry_date.
+    """
+    if not text:
+        return "", "", ""
+
+    dob_m = re.search(
+        r"\b(?:dob|d\.o\.b\.?|date\s*of\s*birth|birth\s*date)\s*[:\-=]?\s*(\d{1,2}[./,-]\d{1,2}[./,-]\d{2,4})\b",
+        text, re.IGNORECASE
+    )
+    iss_m = re.search(
+        r"\b(?:issue\s*date|date\s*of\s*issue|issued(?:\s*on)?|ussue\s*date|doi)\s*[:\-=]?\s*(\d{1,2}[./,-]\d{1,2}[./,-]\d{2,4})\b",
+        text, re.IGNORECASE
+    )
+    exp_m = re.search(
+        r"\b(?:valid\s*(?:till|upto|to|until)|validity(?:\s*\([a-z]+\))?|expiry\s*date|date\s*of\s*expiry|exp(?:iry)?)\s*[:\-=]?\s*(\d{1,2}[./,-]\d{1,2}[./,-]\d{2,4})\b",
+        text, re.IGNORECASE
+    )
+
+    dob_val = _normalize_date_str(dob_m.group(1)) if dob_m else ""
+    issue_val = _normalize_date_str(iss_m.group(1)) if iss_m else ""
+    exp_val = _normalize_date_str(exp_m.group(1)) if exp_m else ""
+
+    all_dates = _extract_all_dates(text)
+
+    def _sort_key(ds: str):
+        ok, dt, _ = parse_and_validate_date(ds)
+        return (0, dt) if ok and dt else (1, datetime.max)
+
+    # If not all 3 dates were explicitly matched to adjacent labels (common in multi-column cards
+    # where OCR reads column headers before values), avoid scrambled/impossible assignments.
+    all_explicit = bool(dob_m and iss_m and exp_m)
+    if not all_explicit and len(all_dates) >= 2:
+        sorted_dates = sorted(all_dates, key=_sort_key)
+        # If DOB wasn't explicitly labeled or got a future date, prefer chronological ordering
+        if not dob_m or not iss_m:
+            dob_val = dob_val if dob_m else sorted_dates[0]
+            rem = [d for d in sorted_dates if _normalize_date_str(d) != _normalize_date_str(dob_val)]
+            if len(rem) >= 2:
+                issue_val, exp_val = rem[0], rem[1]
+            elif len(rem) == 1:
+                ok, dt, _ = parse_and_validate_date(rem[0])
+                if ok and dt and dt > datetime.now():
+                    issue_val, exp_val = "", rem[0]
+                else:
+                    issue_val, exp_val = rem[0], ""
+            return dob_val, issue_val, exp_val
+
+    used = {_normalize_date_str(d) for d in (dob_val, issue_val, exp_val) if d}
+    remaining = sorted([d for d in all_dates if _normalize_date_str(d) not in used], key=_sort_key)
+
+    if not dob_val and remaining:
+        dob_val = remaining.pop(0)
+    if not issue_val and not exp_val and len(remaining) >= 2:
+        issue_val = remaining.pop(0)
+        exp_val = remaining.pop(0)
+    elif not issue_val and not exp_val and len(remaining) == 1:
+        cand = remaining.pop(0)
+        ok, dt, _ = parse_and_validate_date(cand)
+        if ok and dt and dt > datetime.now():
+            exp_val = cand
+        else:
+            issue_val = cand
+    elif not issue_val and remaining:
+        issue_val = remaining.pop(0)
+    elif not exp_val and remaining:
+        exp_val = remaining.pop(0)
+
+    return dob_val, issue_val, exp_val
+
+
 def parse_and_validate_date(date_str: str) -> Tuple[bool, Optional[datetime], Optional[str]]:
     """Tries parsing various standard date formats and validates plausible ranges."""
-    clean = date_str.strip()
-    # Normalize separators
-    clean = re.sub(r"[.\-]", "/", clean)
-    
+    clean = _normalize_date_str(date_str)
+
     formats = ["%d/%m/%Y", "%Y/%m/%d", "%m/%d/%Y", "%d/%m/%y"]
     parsed = None
     for fmt in formats:
@@ -507,15 +606,15 @@ def parse_and_validate_date(date_str: str) -> Tuple[bool, Optional[datetime], Op
             break
         except ValueError:
             continue
-            
+
     if not parsed:
         return False, None, f"Unrecognized date structure: '{date_str}'"
-        
-    # Check logical boundary (e.g., year between 1900 and 2050)
+
+    # Check logical boundary (e.g., year between 1920 and current_year + 30)
     current_year = datetime.now().year
     if parsed.year < 1920 or parsed.year > current_year + 30:
         return False, parsed, f"Date year {parsed.year} outside plausible range (1920 - {current_year+30})"
-        
+
     return True, parsed, None
 
 
@@ -573,33 +672,27 @@ class DocumentFieldValidator:
 
     def detect_document_type(self, full_text: str, user_selected_type: Optional[str] = None) -> str:
         """Classifies document type based on key phrases present and comprehensive classifier."""
-        if user_selected_type and user_selected_type.lower() != "auto":
-            return user_selected_type.lower().replace("-", "_")
-
         classification = self.doc_classifier.classify(full_text, user_selected_type=user_selected_type)
         dt = classification.get("document_type", "unknown")
         if dt != "unknown":
             return dt
 
-        lower_text = full_text.lower()
-        scores = {}
-        for doc_type, keywords in self.doc_signatures.items():
-            scores[doc_type] = sum(1 for kw in keywords if kw in lower_text)
-            
+        lower_text = (full_text or "").lower()
+        scores = {doc_type: sum(1 for kw in keywords if kw in lower_text) for doc_type, keywords in self.doc_signatures.items()}
         best_type, best_score = max(scores.items(), key=lambda x: x[1])
         if best_score > 0:
             return best_type
-        # Fallback inspection by regex
-        if re.search(r"\b(\d{4}[\s-]?\d{4}[\s-]?\d{4}|\d{8}[\s-]?\d{4}|\d{12})\b", full_text):
+        if re.search(r"\b(\d{4}[\s-]?\d{4}[\s-]?\d{4}|\d{8}[\s-]?\d{4}|\d{12})\b", full_text or ""):
             return "aadhaar"
-        if re.search(r"\b([A-Z]{5}[\s-]?[0-9]{4}[\s-]?[A-Z0-9])\b", full_text):
+        if re.search(r"\b([A-Z]{5}[\s-]?[0-9]{4}[\s-]?[A-Z0-9])\b", full_text or ""):
             return "pan"
         return "unknown"
 
     def extract_document_fields(
         self,
         document_type: str,
-        ocr_results: Dict[str, Any]
+        ocr_results: Dict[str, Any],
+        mrz_data: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Dict[str, Any]]:
         """
         Extracts structured document fields adhering to SIH document-specific schemas:
@@ -614,7 +707,8 @@ class DocumentFieldValidator:
         full_text = ocr_results.get("full_text", "")
         tokens = ocr_results.get("tokens", [])
         lines = ocr_results.get("lines", [])
-        mrz_data = self.mrz_parser.parse(full_text, lines)
+        if mrz_data is None:
+            mrz_data = self.mrz_parser.parse(full_text, lines)
         extracted: Dict[str, Dict[str, Any]] = {}
 
         # Normalization
@@ -750,10 +844,7 @@ class DocumentFieldValidator:
                 "status": "valid" if nat else "unknown"
             }
 
-            dates = re.findall(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})\b", full_text)
-            dob = dates[0] if len(dates) >= 1 else ""
-            issue_d = dates[1] if len(dates) >= 2 else ""
-            expiry_d = dates[2] if len(dates) >= 3 else (dates[1] if len(dates) == 2 else "")
+            dob, issue_d, expiry_d = _extract_labeled_dates(full_text)
 
             extracted["date_of_birth"] = {
                 "value": dob or "Not Detected",
@@ -772,19 +863,23 @@ class DocumentFieldValidator:
             }
 
             tm = re.search(r"(?:visa\s*type|type|category)[\s:]+([A-Za-z0-9\-\s]{1,15})", full_text, re.IGNORECASE)
-            v_type = tm.group(1).strip() if tm else ("TOURIST" if "TOURIST" in full_text.upper() else ("BUSINESS" if "BUSINESS" in full_text.upper() else "STANDARD"))
+            if tm:
+                v_type = tm.group(1).strip()
+            else:
+                vt_kw = re.search(r"\b(TOURIST|BUSINESS|STUDENT|WORK|TRANSIT|MEDICAL)\b", full_text.upper())
+                v_type = vt_kw.group(1) if vt_kw else ""
             extracted["visa_type"] = {
-                "value": v_type,
-                "confidence": 0.75,
-                "status": "valid"
+                "value": v_type or "Not Specified",
+                "confidence": 0.75 if v_type else 0.0,
+                "status": "valid" if v_type else "unknown"
             }
 
             em = re.search(r"\b(MULTIPLE|SINGLE|DOUBLE|MULT|01|02|M)\b", full_text.upper())
-            entries = em.group(1) if em else "SINGLE"
+            entries = em.group(1) if em else ""
             extracted["entries"] = {
-                "value": entries,
-                "confidence": 0.70,
-                "status": "valid"
+                "value": entries or "Not Specified",
+                "confidence": 0.70 if entries else 0.0,
+                "status": "valid" if entries else "unknown"
             }
 
             dm = re.search(r"(\d{1,3}\s*(?:DAYS|MONTHS|YEARS))", full_text, re.IGNORECASE)
@@ -887,7 +982,7 @@ class DocumentFieldValidator:
             if not pan_match:
                 cand_m = re.search(r"(?:account\s*number|number|pan)[\s:]*([A-Z0-9]{10})\b", full_text, re.IGNORECASE)
                 if not cand_m:
-                    cand_m = re.search(r"\b([A-Z0-9]{10})\b", full_text.upper())
+                    cand_m = re.search(r"\b(?=[A-Z0-9]*\d)([A-Z0-9]{10})\b", full_text.upper())
                 if cand_m:
                     pan_match = cand_m
             pan_val = pan_match.group(1).strip() if pan_match else "Not Detected"
@@ -958,13 +1053,13 @@ class DocumentFieldValidator:
 
         # 5. DRIVING LICENCE SCHEMA
         elif doc_type_clean == "driving_license":
-            dl_m = re.search(r"\b([A-Z]{2}[-\s]?[0-9]{2}[-\s]?[0-9]{4}[-\s]?[0-9]{7})\b", full_text.upper())
+            dl_m = re.search(r"\b([A-Z]{2}[-\s]?[0-9OI]{2}[-\s]?[0-9]{4}[-\s]?[0-9]{7})\b", full_text.upper())
             if not dl_m:
-                dl_m = re.search(r"\b([A-Z]{2}[0-9]{11,14})\b", full_text.upper())
+                dl_m = re.search(r"\b([A-Z]{2}[0-9OI]{2}[0-9]{9,12})\b", full_text.upper())
             if not dl_m:
                 dl_m = re.search(r"(?:dl|licence|license)\s*no\.?[\s:]*([A-Z0-9\-]{8,18})", full_text, re.IGNORECASE)
 
-            dl_num = dl_m.group(1).strip() if dl_m else "Not Detected"
+            dl_num = _normalize_dl_ocr(dl_m.group(1)) if dl_m else "Not Detected"
             conf, _ = self._get_field_ocr_confidence(dl_num, tokens)
             is_dl_valid, _ = validate_dl_format(dl_num) if dl_num != "Not Detected" else (False, None)
             extracted["licence_number"] = {
@@ -981,10 +1076,7 @@ class DocumentFieldValidator:
                 "status": "valid" if name_val else "unknown"
             }
 
-            dates = re.findall(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})\b", full_text)
-            dob_val = dates[0] if len(dates) >= 1 else ""
-            issue_val = dates[1] if len(dates) >= 2 else ""
-            exp_val = dates[2] if len(dates) >= 3 else (dates[1] if len(dates) == 2 else "")
+            dob_val, issue_val, exp_val = _extract_labeled_dates(full_text)
 
             extracted["date_of_birth"] = {
                 "value": dob_val or "Not Detected",
@@ -1002,20 +1094,20 @@ class DocumentFieldValidator:
                 "status": "valid" if exp_val else "unknown"
             }
 
-            vm = re.search(r"\b(LMV|MCWG|MCWOG|HGMV|HPMV|TRANS|CLASS\s*[A-Z0-9]+)\b", full_text.upper())
-            vclass = vm.group(1) if vm else "LMV (Standard)"
+            vm = re.search(r"\b(LMV(?:-NT|-COMM|-TR)?|MCWG|MCWOG|HGMV|HPMV|HMV|TRANS|HAZ|2WN|3W-NT)\b", full_text.upper())
+            vclass = vm.group(1) if vm else ""
             extracted["vehicle_class"] = {
-                "value": vclass,
-                "confidence": 0.75,
-                "status": "valid"
+                "value": vclass or "Not Specified",
+                "confidence": 0.75 if vclass else 0.0,
+                "status": "valid" if vclass else "unknown"
             }
 
-            auth_m = re.search(r"(?:rto|transport authority|state)[\s:]+([A-Za-z\s]{3,25})", full_text, re.IGNORECASE)
-            auth_val = auth_m.group(1).strip() if auth_m else "Transport Authority"
+            auth_m = re.search(r"(?:rto|transport\s*authority)[\s:]+([A-Za-z0-9\s()]{3,25})", full_text, re.IGNORECASE)
+            auth_val = auth_m.group(1).strip() if auth_m else ""
             extracted["issuing_authority"] = {
-                "value": auth_val,
-                "confidence": 0.65,
-                "status": "valid"
+                "value": auth_val or "Not Specified",
+                "confidence": 0.65 if auth_val else 0.0,
+                "status": "valid" if auth_val else "unknown"
             }
 
             if dl_num != "Not Detected":
@@ -1147,10 +1239,7 @@ class DocumentFieldValidator:
                 "status": "valid" if nat_m else "unknown"
             }
 
-            dates = re.findall(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})\b", full_text)
-            dob_val = dates[0] if len(dates) >= 1 else ""
-            issue_val = dates[1] if len(dates) >= 2 else ""
-            exp_val = dates[2] if len(dates) >= 3 else (dates[1] if len(dates) == 2 else "")
+            dob_val, issue_val, exp_val = _extract_labeled_dates(full_text)
 
             extracted["date_of_birth"] = {
                 "value": dob_val or "Not Detected",
@@ -1169,19 +1258,19 @@ class DocumentFieldValidator:
             }
 
             pt_m = re.search(r"(?:permit\s*type|type)[\s:]+([A-Za-z\s]{3,25})", full_text, re.IGNORECASE)
-            pt_val = pt_m.group(1).strip() if pt_m else "Entry / Travel Authorization"
+            pt_val = pt_m.group(1).strip() if pt_m else ""
             extracted["permit_type"] = {
-                "value": pt_val,
-                "confidence": 0.70,
-                "status": "valid"
+                "value": pt_val or "Not Specified",
+                "confidence": 0.70 if pt_val else 0.0,
+                "status": "valid" if pt_val else "unknown"
             }
 
             auth_m = re.search(r"(?:authority|department|ministry)[\s:]+([A-Za-z\s]{3,30})", full_text, re.IGNORECASE)
-            auth_val = auth_m.group(1).strip() if auth_m else "Immigration Authority"
+            auth_val = auth_m.group(1).strip() if auth_m else ""
             extracted["issuing_authority"] = {
-                "value": auth_val,
-                "confidence": 0.65,
-                "status": "valid"
+                "value": auth_val or "Not Specified",
+                "confidence": 0.65 if auth_val else 0.0,
+                "status": "valid" if auth_val else "unknown"
             }
 
         else:
@@ -1199,7 +1288,8 @@ class DocumentFieldValidator:
         extracted_fields_or_ocr: Optional[Any] = None,
         ocr_or_extracted: Optional[Any] = None,
         extracted_fields: Optional[Dict[str, Dict[str, Any]]] = None,
-        ocr_results: Optional[Dict[str, Any]] = None
+        ocr_results: Optional[Dict[str, Any]] = None,
+        mrz_data: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """
         Executes document-specific validation engine checks.
@@ -1222,15 +1312,17 @@ class DocumentFieldValidator:
 
         if actual_ocr is None:
             actual_ocr = {}
+
+        full_text = actual_ocr.get("full_text", "")
+        lines = actual_ocr.get("lines", [])
+        if mrz_data is None:
+            mrz_data = self.mrz_parser.parse(full_text, lines)
+
         if actual_fields is None:
-            actual_fields = self.extract_document_fields(document_type, actual_ocr)
+            actual_fields = self.extract_document_fields(document_type, actual_ocr, mrz_data=mrz_data)
 
         ocr_results = actual_ocr
         extracted_fields = actual_fields
-
-        full_text = ocr_results.get("full_text", "")
-        lines = ocr_results.get("lines", [])
-        mrz_data = self.mrz_parser.parse(full_text, lines)
 
         checks: List[Dict[str, Any]] = []
         penalties = 0
@@ -1485,17 +1577,21 @@ class DocumentFieldValidator:
         tokens = ocr_results.get("tokens", [])
         lines = ocr_results.get("lines", [])
 
-        # 1. Document Classification & Routing
+        # 1. Document Classification & Routing (single classification pass)
         classification = self.doc_classifier.classify(full_text, user_selected_type=user_selected_type)
         sih_type = classification.get("document_type", "unknown")
         if sih_type == "unknown":
-            legacy_type = self.detect_document_type(full_text, user_selected_type=user_selected_type)
-            if legacy_type in ["aadhaar", "pan"]:
+            lower_text = full_text.lower()
+            scores = {dt: sum(1 for kw in kws if kw in lower_text) for dt, kws in self.doc_signatures.items()}
+            best_t, best_s = max(scores.items(), key=lambda x: x[1])
+            if best_s > 0:
+                sih_type = "national_id" if best_t in ["aadhaar", "pan"] else ("driving_license" if best_t == "dl" else best_t)
+            elif re.search(r"\b(\d{4}[\s-]?\d{4}[\s-]?\d{4}|\d{8}[\s-]?\d{4}|\d{12})\b", full_text):
                 sih_type = "national_id"
-            elif legacy_type == "dl":
-                sih_type = "driving_license"
-            elif legacy_type in DOCUMENT_TYPES:
-                sih_type = legacy_type
+            elif re.search(r"\b([A-Z]{5}[\s-]?[0-9]{4}[\s-]?[A-Z0-9])\b", full_text):
+                sih_type = "national_id"
+
+        mrz_data = self.mrz_parser.parse(full_text, lines) if sih_type in ("passport", "visa") else None
 
         doc_type = sih_type
         if sih_type == "national_id":
@@ -1629,7 +1725,7 @@ class DocumentFieldValidator:
             if not pan_match:
                 cand_m = re.search(r"(?:account\s*number|number|pan)[\s:]*([A-Z0-9]{10})\b", full_text, re.IGNORECASE)
                 if not cand_m:
-                    cand_m = re.search(r"\b([A-Z0-9]{10})\b", full_text.upper())
+                    cand_m = re.search(r"\b(?=[A-Z0-9]*\d)([A-Z0-9]{10})\b", full_text.upper())
                 if cand_m:
                     pan_match = cand_m
             if pan_match:
@@ -1766,7 +1862,7 @@ class DocumentFieldValidator:
                     })
 
         elif doc_type == "passport":
-            mrz_res = self.mrz_parser.parse(full_text, lines)
+            mrz_res = mrz_data if mrz_data is not None else self.mrz_parser.parse(full_text, lines)
             
             # Calculate MRZ line clarity
             mrz_conf = 0.0
@@ -1925,10 +2021,10 @@ class DocumentFieldValidator:
                 })
 
         elif doc_type in ["dl", "driving_license"]:
-            dl_m = re.search(r"\b([A-Z]{2}[-\s]?[0-9]{2}[-\s]?[0-9]{4}[-\s]?[0-9]{7}|[A-Z]{2}[0-9]{11,14})\b", full_text.upper())
+            dl_m = re.search(r"\b([A-Z]{2}[-\s]?[0-9OI]{2}[-\s]?[0-9]{4}[-\s]?[0-9]{7}|[A-Z]{2}[0-9OI]{2}[0-9]{9,12})\b", full_text.upper())
             if not dl_m:
                 dl_m = re.search(r"(?:dl|licence|license)\s*no\.?[\s:]*([A-Z0-9\-]{8,18})", full_text, re.IGNORECASE)
-            dl_num = dl_m.group(1).strip() if dl_m else ""
+            dl_num = _normalize_dl_ocr(dl_m.group(1)) if dl_m else ""
             if dl_num:
                 conf, _ = self._get_field_ocr_confidence(dl_num, tokens)
                 is_dl_valid, dl_err = validate_dl_format(dl_num)
@@ -1990,12 +2086,9 @@ class DocumentFieldValidator:
                             "evidence_level": "WEAK"
                         })
 
-                # Check chronological validity
-                dates = re.findall(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})\b", full_text)
-                dob_val = dates[0] if len(dates) >= 1 else None
-                issue_val = dates[1] if len(dates) >= 2 else None
-                exp_val = dates[2] if len(dates) >= 3 else (dates[1] if len(dates) == 2 else None)
-                v_res = evaluate_dl_validity(issue_val, exp_val, dob_val)
+                # Check chronological validity using labeled date extraction
+                dob_val, issue_val, exp_val = _extract_labeled_dates(full_text)
+                v_res = evaluate_dl_validity(issue_val or None, exp_val or None, dob_val or None)
                 if v_res["status"] == "VALIDITY_INCONSISTENCY":
                     overall_nlp_penalty += 35
                     reasons.append(v_res["details"])
@@ -2121,7 +2214,7 @@ class DocumentFieldValidator:
             })
 
         # 2. Date checks (DOB, Issue Date, Expiry)
-        date_matches = re.findall(r"\b(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})\b", full_text)
+        date_matches = _extract_all_dates(full_text)
         valid_dates = []
         for d_str in date_matches:
             ok, parsed, err = parse_and_validate_date(d_str)
@@ -2129,7 +2222,7 @@ class DocumentFieldValidator:
                 valid_dates.append((d_str, parsed))
             else:
                 field_conf, is_field_confident = self._get_field_ocr_confidence(d_str, tokens)
-                if is_field_confident:
+                if is_field_confident or field_conf >= 0.60:
                     overall_nlp_penalty += 35
                     reasons.append(f"Invalid date format or impossible date: {d_str} ({err})")
                     field_evaluations.append({
@@ -2143,7 +2236,7 @@ class DocumentFieldValidator:
                     })
                 else:
                     overall_nlp_penalty += 8
-                    reasons.append(f"Uncertain date entry: '{d_str}' has low OCR clarity ({field_conf:.2f} < 0.65)")
+                    reasons.append(f"Uncertain date entry: '{d_str}' has low OCR clarity ({field_conf:.2f} < 0.60)")
                     field_evaluations.append({
                         "field": "Date Entry",
                         "value": d_str,
@@ -2182,12 +2275,10 @@ class DocumentFieldValidator:
         # 3. Check token OCR confidence consistency
         # Spliced text often exhibits an anomalous sudden drop or deviation in OCR confidence
         confidences = [t.get("confidence", 1.0) for t in tokens if "confidence" in t]
-        conf_anomaly_detected = False
         if len(confidences) >= 5:
             avg_conf = sum(confidences) / len(confidences)
             outliers = [t for t in tokens if t.get("confidence", 1.0) < (avg_conf - 0.45)]
             if len(outliers) > 0:
-                conf_anomaly_detected = True
                 overall_nlp_penalty += 5
                 outlier_words = ", ".join([f"'{o.get('text', '')}' ({o.get('confidence', 0):.2f})" for o in outliers[:3]])
                 msg = f"Minor OCR confidence disparity on {len(outliers)} word(s): {outlier_words} contrast with baseline ({avg_conf:.2f})"
@@ -2201,9 +2292,11 @@ class DocumentFieldValidator:
                     "evidence_level": "WEAK"
                 })
 
-        # SIH Classification and Schema Validation
-        schema_fields = self.extract_document_fields(sih_type, ocr_results)
-        val_engine = self.validate_document(sih_type, ocr_results, extracted_fields=schema_fields)
+        # SIH Classification and Schema Validation (reuse mrz_data)
+        if mrz_data is None:
+            mrz_data = self.mrz_parser.parse(full_text, lines)
+        schema_fields = self.extract_document_fields(sih_type, ocr_results, mrz_data=mrz_data)
+        val_engine = self.validate_document(sih_type, ocr_results, extracted_fields=schema_fields, mrz_data=mrz_data)
 
         # Bridge any critical failures from val_engine not already in field_evaluations
         for chk in val_engine.get("checks", []):

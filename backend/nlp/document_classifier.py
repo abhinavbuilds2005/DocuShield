@@ -62,8 +62,9 @@ KEYWORD_SIGNATURES = {
     ],
     "driving_license": [
         "driving licence", "driving license", "driver license", "driver licence",
-        "motor vehicles", "transport department", "dl no", "licence no",
-        "license no", "union of india", "class of vehicle", "lmv", "mcwg",
+        "indian union", "indian' union", "drivin", "motor vehicles", "motor vehicle",
+        "transport department", "dl no", "licence no", "license no", "union of india",
+        "class of vehicle", "lmv", "mcwg", "non transport", "valid till",
         "authorisation to drive", "rto", "transport authority"
     ],
     "permit": [
@@ -158,9 +159,17 @@ class DocumentClassifier:
 
         # 3. Check for specific national identifiers
         # Voter ID / EPIC format (3 uppercase letters followed by 7 digits)
-        if re.search(r"\b[A-Z]{3}[0-9]{7}\b", clean_text.upper()):
+        # Do not misclassify a tampered PAN card (e.g. ABC9999999 under Income Tax Dept) as Voter ID
+        is_explicit_tax_card = ("income tax" in lower_text or "permanent account" in lower_text)
+        if re.search(r"\b[A-Z]{3}[0-9]{7}\b", clean_text.upper()) and not is_explicit_tax_card:
             scores["voter_id"] += 7
             scores["national_id"] += 3
+
+        # Strong issuer phrase weights for PAN & Voter ID
+        if "permanent account number" in lower_text or "income tax department" in lower_text:
+            scores["pan"] += 4
+        if "election commission" in lower_text or "electoral photo identity" in lower_text:
+            scores["voter_id"] += 4
 
         # 12-digit Indian Aadhaar or UID patterns
         if re.search(r"\b(\d{4}[\s-]?\d{4}[\s-]?\d{4})\b", clean_text):

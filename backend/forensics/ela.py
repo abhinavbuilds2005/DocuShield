@@ -243,21 +243,6 @@ class ErrorLevelAnalysis:
                             })
                             break
 
-                    if is_photo_ela_anomaly or is_photo_seam_anomaly:
-                        already_flagged = any(
-                            self._iou([photo_x, photo_y, photo_w, photo_h], b["box"]) > 0.3
-                            for b in flagged_boxes
-                        )
-                        if not already_flagged:
-                            reason_msg = f"Portrait region exhibits abnormal recompression error (ROI: {p_mean:.1f} vs card substrate: {bg_mean:.1f})" if is_photo_ela_anomaly else seam_reason
-                            flagged_boxes.append({
-                                "box": [photo_x, photo_y, photo_w, photo_h],
-                                "score": 0.92,
-                                "label": "Photo Splicing / Boundary Seam",
-                                "reason": reason_msg
-                            })
-                            break
-
     @staticmethod
     def _iou(box1, box2):
         """Compute IoU between two [x, y, w, h] boxes."""

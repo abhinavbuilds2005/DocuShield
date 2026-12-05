@@ -140,3 +140,74 @@ def test_cors_origin_parser():
     default_parsed = parse_allowed_origins("")
     assert "http://localhost:5173" in default_parsed
 
+
+def test_cors_rejects_arbitrary_onrender_subdomain():
+    """Arbitrary third-party *.onrender.com domains must NOT be granted CORS access."""
+    response = client.options(
+        "/api/health",
+        headers={
+            "Origin": "https://evil-attacker.onrender.com",
+            "Access-Control-Request-Method": "GET"
+        }
+    )
+    assert response.headers.get("access-control-allow-origin") != "https://evil-attacker.onrender.com"
+
+
+def test_security_headers_present():
+    """Verifies defensive HTTP security headers are attached to responses."""
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    assert res.headers.get("x-content-type-options") == "nosniff"
+    assert res.headers.get("x-frame-options") == "DENY"
+    assert res.headers.get("referrer-policy") == "no-referrer"
+    assert res.headers.get("cross-origin-resource-policy") == "same-origin"
+    assert "model_path" not in res.json().get("field_detector", {})
+
+    screen_res = client.post("/api/screen", data={"sample_id": "mock_aadhaar_01_genuine.png"})
+    assert screen_res.status_code == 200
+    assert "no-store" in screen_res.headers.get("cache-control", "")
+
+
+def test_path_traversal_sibling_prefix_blocked():
+    """_is_within_dir must reject sibling directory prefix collisions."""
+    import os
+    from backend.app import _is_within_dir, DATA_DIR
+    sibling = os.path.realpath(DATA_DIR) + "_evil"
+    assert _is_within_dir(DATA_DIR, os.path.join(sibling, "secret.png")) is False
+    assert _is_within_dir(DATA_DIR, os.path.join(DATA_DIR, "mock_aadhaar_01_genuine.png")) is True
+
+
+def test_pii_masking_deep_response_scrubbing():
+    """Verifies ID_number (PAN/EPIC), full_name, passport, MRZ, and debug fields are scrubbed."""
+    from backend.nlp.pii_masking import sanitize_screening_response
+    payload = {
+        "schema_fields": {
+            "ID_number": {"value": "ABCPE1234F", "status": "valid"},
+            "full_name": {"value": "Aaditya Kumawat", "status": "valid"},
+            "passport_number": {"value": "AN499565", "status": "valid"},
+            "mrz": {"value": "P<INDKUMAWAT<<AADITYA<<< | AN499565<2IND0604235M3608108<<<", "status": "valid"},
+        },
+        "validation_rules": [
+            {"rule": "Tax ID", "status": "PASS", "details": "Valid PAN ABCPE1234F and EPIC WBD1234567"}
+        ],
+        "why_this_verdict": {
+            "cautions": ["Check PAN ABCPE1234F and Aadhaar 5428 9162 3811"],
+            "detected_anomalies": [],
+            "critical_evidence": [],
+        },
+        "forensic_decision_debug": {
+            "triggered_signals": ["Mismatch on ABCPE1234F"],
+            "checksum_result": {"fields": [{"field": "PAN", "value": "ABCPE1234F", "details": "PAN ABCPE1234F"}]},
+        }
+    }
+    clean = sanitize_screening_response(payload)
+    assert clean["schema_fields"]["ID_number"]["value"] == "ABCPE****F"
+    assert clean["schema_fields"]["full_name"]["value"] == "A****** K******"
+    assert clean["schema_fields"]["passport_number"]["value"] == "A*****65"
+    assert "KUMAWAT" not in clean["schema_fields"]["mrz"]["value"]
+    assert "ABCPE1234F" not in clean["validation_rules"][0]["details"]
+    assert "WBD1234567" not in clean["validation_rules"][0]["details"]
+    assert "5428 9162 3811" not in clean["why_this_verdict"]["cautions"][0]
+    assert "ABCPE1234F" not in clean["forensic_decision_debug"]["triggered_signals"][0]
+    assert clean["forensic_decision_debug"]["checksum_result"]["fields"][0]["value"] == "ABCPE****F"
+

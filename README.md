@@ -214,7 +214,7 @@ Builds optimized production assets into `frontend/dist/`.
 
 ### 4. Running Automated Tests
 ```powershell
-# Run the complete test suite (90 passing tests):
+# Run the complete test suite (228 passing tests):
 python -m pytest backend/tests -v
 ```
 

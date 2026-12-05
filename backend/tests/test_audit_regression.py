@@ -190,3 +190,74 @@ def test_visual_to_mrz_passport_number_mismatch(validator):
     assert len(mismatch_eval) > 0
     assert mismatch_eval[0]["status"] == "FAIL"
     assert mismatch_eval[0]["is_deterministic"] is True
+
+
+def test_forensic_verdict_inequality_semantics():
+    """ForensicVerdict must implement __ne__ consistently with __eq__."""
+    from backend.fusion import ForensicVerdict
+    v = ForensicVerdict("STRUCTURALLY_VALID_UNVERIFIED")
+    assert v == "AUTHENTIC"
+    assert not (v != "AUTHENTIC")
+    assert v != "SUSPICIOUS"
+
+
+def test_two_date_dl_and_comma_typo_no_false_chronology(validator):
+    """DLs with 2 extracted dates or OCR comma typo (29,09/1998) must not fabricate duplicate issue=expiry."""
+    ocr_two_dates = {
+        "full_text": "UNION OF INDIA DRIVING LICENCE DL NO KL-0720190054321 DOB 29,09/1998 Issue Date: 15/10/2019 Valid Till: 14/10/2039",
+        "tokens": [{"text": "KL-0720190054321", "confidence": 0.95}],
+        "lines": []
+    }
+    res = validator.validate(ocr_two_dates, user_selected_type="driving_license")
+    assert res["has_deterministic_failure"] is False
+    assert res["schema_fields"]["issue_date"]["value"] == "15/10/2019"
+    assert res["schema_fields"]["expiry_date"]["value"] == "14/10/2039"
+
+    # Only 2 dates in text (Issue + Expiry): must not duplicate date into both issue & expiry
+    ocr_only_two = {
+        "full_text": "UNION OF INDIA DRIVING LICENCE DL NO KL-0720190054321 15/10/2019 14/10/2039",
+        "tokens": [{"text": "KL-0720190054321", "confidence": 0.95}],
+        "lines": []
+    }
+    res2 = validator.validate(ocr_only_two, user_selected_type="driving_license")
+    assert res2["has_deterministic_failure"] is False
+
+
+def test_multicolumn_real_dl_dates_and_rto_ocr_tolerance(validator):
+    """Real multi-column DL (Issue/Validity printed above DOB, plus BR06 read as BRO6) passes cleanly."""
+    ocr_real_dl = {
+        "full_text": "Indian Union Driving Licence Bihar BRO6 20260049058 Issue Validity 07/08/2026 Validity 24/01/2046 Date Of Birth 25/01/2006",
+        "tokens": [{"text": "BRO6", "confidence": 0.98}, {"text": "20260049058", "confidence": 0.99}],
+        "lines": []
+    }
+    res = validator.validate(ocr_real_dl)
+    assert res["document_type"] == "driving_license"
+    assert res["has_deterministic_failure"] is False
+    assert res["schema_fields"]["state_code"]["value"] == "BR"
+
+
+def test_tampered_pan_regex_not_misclassified_as_voter_id(validator):
+    """An invalid 10-char PAN like ABC9999999 under Income Tax Dept must classify as PAN, not Voter ID."""
+    ocr_pan = {
+        "full_text": "INCOME TAX DEPARTMENT GOVT OF INDIA PERMANENT ACCOUNT NUMBER ABC9999999 DOB 05/03/1994",
+        "tokens": [{"text": "ABC9999999", "confidence": 0.96}],
+        "lines": []
+    }
+    res = validator.validate(ocr_pan)
+    assert res["document_type"] == "pan"
+    assert res["has_deterministic_failure"] is True
+
+
+def test_unreadable_unknown_document_routes_to_manual_review(pipeline, tmp_path):
+    """An unreadable/unknown image with 0 verified fields must NOT return 99.5% STRUCTURALLY_VALID_UNVERIFIED."""
+    import numpy as np
+    import cv2
+    rng = np.random.default_rng(42)
+    noisy = rng.integers(180, 230, (300, 500, 3), dtype=np.uint8)
+    cv2.putText(noisy, "8 8 1 # E L 6", (60, 150), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (60, 60, 60), 2)
+    noisy = cv2.GaussianBlur(noisy, (5, 5), 1.5)
+    p = str(tmp_path / "unreadable.png")
+    cv2.imwrite(p, noisy)
+    res = pipeline.screen_document(p, benchmark_mode=False)
+    assert str(res["verdict"]) == "MANUAL_REVIEW_REQUIRED"
+    assert res["authenticity_score"] <= 70.0

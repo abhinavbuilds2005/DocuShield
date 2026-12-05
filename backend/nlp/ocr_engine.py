@@ -63,33 +63,40 @@ def _init_easyocr():
         return _EASYOCR_READER
     _EASYOCR_INIT_ATTEMPTED = True
 
-    # Memory optimization for 512MB container environments
+    is_render = os.environ.get("RENDER", "").lower() == "true"
+    force_cpu = os.environ.get("OCR_FORCE_CPU", "").lower() in ("true", "1", "yes")
+    use_gpu = False
+
+    # Memory optimization for 512MB container environments; multi-threaded CPU elsewhere
+    # (GPU is opt-in via OCR_GPU=true to preserve deterministic CPU OCR calibration)
     try:
         import torch
-        torch.set_num_threads(1)
-        if hasattr(torch, "set_num_interop_threads"):
-            torch.set_num_interop_threads(1)
+        if is_render:
+            torch.set_num_threads(1)
+            if hasattr(torch, "set_num_interop_threads"):
+                torch.set_num_interop_threads(1)
+        elif not force_cpu and torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            gpu_pref = os.environ.get("OCR_GPU", "false").strip().lower()
+            use_gpu = (gpu_pref in ("true", "1", "yes"))
     except Exception:
         pass
 
     try:
         import easyocr
-        user_home = os.path.expanduser("~")
-        model_dir = os.path.join(user_home, ".EasyOCR", "model")
+        model_dir = os.path.join(os.path.expanduser("~"), ".EasyOCR", "model")
         craft_file = os.path.join(model_dir, "craft_mlt_25k.pth")
         has_weights = (
-            os.path.exists(model_dir)
-            and os.path.exists(craft_file)
+            os.path.exists(craft_file)
             and os.path.getsize(craft_file) > 1_000_000
         )
         _EASYOCR_READER = easyocr.Reader(
             ['en'],
-            gpu=False,
+            gpu=use_gpu,
             verbose=False,
             download_enabled=not has_weights
         )
         _EASYOCR_AVAILABLE = True
-        print("[OCR] EasyOCR initialized successfully (lazy loaded)")
+        print(f"[OCR] EasyOCR initialized successfully (lazy loaded, gpu={use_gpu})")
         return _EASYOCR_READER
     except Exception as e:
         print(f"[OCR] EasyOCR initialization failed: {e}")
@@ -246,6 +253,7 @@ class OCREngine:
     def _run_easyocr(self, img: np.ndarray, w: int, h: int) -> Optional[Dict[str, Any]]:
         """Run EasyOCR on the image with memory optimizations for 512MB RAM environments.
         Returns None on failure."""
+        is_render = os.environ.get("RENDER", "").lower() == "true"
         try:
             if len(img.shape) == 3 and img.shape[2] == 3:
                 rgb_img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -253,7 +261,6 @@ class OCREngine:
                 rgb_img = img
 
             # Standardize max dimension to avoid double-downscaling (960px on Render 512MB RAM, 1280px elsewhere)
-            is_render = os.environ.get("RENDER", "").lower() == "true"
             max_ocr_dim = 960 if is_render else 1280
             max_curr = max(w, h)
             if max_curr > max_ocr_dim:
@@ -278,16 +285,9 @@ class OCREngine:
                     ocr_input,
                     batch_size=1,
                     workers=0,
-                    canvas_size=960 if is_render else 1280,
+                    canvas_size=max_ocr_dim,
                     mag_ratio=1.0
                 )
-
-            # Reclaim intermediate memory buffers on memory-constrained cloud hosts
-            try:
-                import gc
-                gc.collect()
-            except Exception:
-                pass
 
             lines = []
             tokens = []
@@ -354,11 +354,12 @@ class OCREngine:
             print(f"[OCR] EasyOCR processing error: {e}")
             return None
         finally:
-            try:
-                import gc
-                gc.collect()
-            except Exception:
-                pass
+            if is_render:
+                try:
+                    import gc
+                    gc.collect()
+                except Exception:
+                    pass
 
     def _run_tesseract(self, img: np.ndarray, w: int, h: int) -> Optional[Dict[str, Any]]:
         """Run Tesseract OCR on the image. Returns None on failure."""
